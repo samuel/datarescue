@@ -9,8 +9,11 @@ import (
 	"testing"
 
 	"samuelks.com/datarescue/ddrescue"
+	"samuelks.com/datarescue/diskimage"
 	"samuelks.com/datarescue/internal/subcmd"
+	"samuelks.com/datarescue/internal/testiso"
 	"samuelks.com/datarescue/internal/testout"
+	"samuelks.com/datarescue/internal/testwii"
 )
 
 // imageWith writes an image whose byte at off is magic, so a fake driver's
@@ -110,6 +113,80 @@ func TestDetectNothingRecognized(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Detect = %q; want it to mention %s", err, want)
 		}
+	}
+}
+
+// wiiImage writes an image whose header a Wii disc carries and whose remaining
+// bytes are zero, so no filesystem probe can claim it.
+func wiiImage(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "wii.iso")
+	if err := os.WriteFile(path, testwii.Build(testwii.Options{}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A Wii disc carries none of the formats this tool reads. Saying that is more
+// useful than "no filesystem found", which reads as damage or a wrong flag.
+func TestDetectReportsAWiiDiscAsUnsupported(t *testing.T) {
+	t.Parallel()
+	path := wiiImage(t)
+	for _, tc := range []struct {
+		name string
+		cf   *CommonFlags
+	}{
+		{"probing", &CommonFlags{Offset: -1}},
+		{"forced", &CommonFlags{Offset: -1, FS: "ext"}},
+		{"explicit offset", &CommonFlags{Offset: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, _, err := Detect(path, tc.cf, []Driver{fat(), ext()})
+			if err == nil {
+				t.Fatal("Detect on a Wii disc returned no error")
+			}
+			for _, want := range []string{
+				"Nintendo Wii disc image",
+				`"Super Cool Game" (R1ME01)`,
+				"not supported",
+				"AES-encrypted",
+				"FST",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Detect = %q; want it to mention %q", err, want)
+				}
+			}
+			for _, unwanted := range []string{"no filesystem found", "no ext volume"} {
+				if strings.Contains(err.Error(), unwanted) {
+					t.Errorf("Detect = %q; want no %q", err, unwanted)
+				}
+			}
+			if subcmd.ExitFor(err) != subcmd.ExitFailure {
+				t.Errorf("exit for a Wii disc = %d; want ExitFailure", subcmd.ExitFor(err))
+			}
+		})
+	}
+}
+
+// The map explains what the image lost, so it survives the Wii answer the way
+// it survives every other failure to locate a volume.
+func TestDetectWiiDiscKeepsTheRescueMap(t *testing.T) {
+	t.Parallel()
+	img := testwii.Build(testwii.Options{})
+	mapText := testiso.Damage(img, testiso.SectorSize, 16)
+	path := filepath.Join(t.TempDir(), "wii.iso")
+	if err := os.WriteFile(path, img, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".map", []byte(mapText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, _, err := Detect(path, &CommonFlags{Offset: -1}, []Driver{fat(), ext()})
+	var nf *diskimage.NotFoundError
+	if !errors.As(err, &nf) || nf.MapPath == "" {
+		t.Fatalf("Detect = %v; want a *diskimage.NotFoundError carrying the map", err)
 	}
 }
 

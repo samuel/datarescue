@@ -12,6 +12,7 @@ import (
 	"samuelks.com/datarescue/diskimage"
 	"samuelks.com/datarescue/internal/fstool"
 	"samuelks.com/datarescue/internal/testiso"
+	"samuelks.com/datarescue/internal/testwii"
 	"samuelks.com/datarescue/iso"
 )
 
@@ -84,6 +85,62 @@ func TestTheMapTravelsWithTheFailure(t *testing.T) {
 	var nf *diskimage.NotFoundError
 	if !errors.As(err, &nf) || nf.MapPath == "" {
 		t.Fatalf("Detect = %v; want a *diskimage.NotFoundError carrying the map", err)
+	}
+}
+
+// wiiISO writes a Wii disc header with an unrecovered volume descriptor beside
+// it, so the ISO probe has something to mistake for damage.
+func wiiISO(t *testing.T) string {
+	t.Helper()
+	img := testwii.Build(testwii.Options{})
+	mapText := testiso.Damage(img, testiso.SectorSize, 16)
+	path := filepath.Join(t.TempDir(), "wii.iso")
+	if err := os.WriteFile(path, img, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".map", []byte(mapText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A Wii disc is not a damaged ISO. Its header says what it is, and that answer
+// outranks a probe that could not read a volume descriptor the disc never had.
+func TestWiiDiscIsReportedAsUnsupported(t *testing.T) {
+	t.Parallel()
+	path := wiiISO(t)
+	for _, tc := range []struct {
+		name string
+		cf   *fstool.CommonFlags
+	}{
+		{"probing", &fstool.CommonFlags{Offset: -1}},
+		{"forced", &fstool.CommonFlags{Offset: -1, FS: "iso"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, _, err := fstool.Detect(path, tc.cf, []fstool.Driver{New()})
+			if err == nil {
+				t.Fatal("Detect on a Wii disc returned no error")
+			}
+			for _, want := range []string{
+				"Nintendo Wii disc image",
+				`"Super Cool Game" (R1ME01)`,
+				"not supported",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Detect = %q; want it to mention %q", err, want)
+				}
+			}
+			for _, unwanted := range []string{"no iso volume", "could not determine whether this is iso"} {
+				if strings.Contains(err.Error(), unwanted) {
+					t.Errorf("Detect = %q; want no %q", err, unwanted)
+				}
+			}
+			var nf *diskimage.NotFoundError
+			if !errors.As(err, &nf) || nf.MapPath == "" {
+				t.Errorf("Detect = %v; want the rescue map carried with the error", err)
+			}
+		})
 	}
 }
 

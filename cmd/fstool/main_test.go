@@ -11,6 +11,7 @@ import (
 	"samuelks.com/datarescue/internal/testfixture"
 	"samuelks.com/datarescue/internal/testiso"
 	"samuelks.com/datarescue/internal/testout"
+	"samuelks.com/datarescue/internal/testwii"
 )
 
 // run invokes one subcommand the way main does.
@@ -45,6 +46,32 @@ func isoImage(t *testing.T) string {
 func extImage(t *testing.T) string {
 	t.Helper()
 	return testfixture.File(t, filepath.Join("..", "..", "extfs", "testdata", "disk.img.gz"))
+}
+
+func wiiImage(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "wii.iso")
+	if err := os.WriteFile(path, testwii.Build(testwii.Options{}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A Wii disc is recognized and refused. That is a failure of the run, not
+// damage to a volume: there is no volume to call degraded, and no -fs value
+// makes its encrypted partitions readable.
+func TestWiiDiscIsUnsupported(t *testing.T) {
+	img := wiiImage(t)
+	for _, args := range [][]string{
+		{"info", img},
+		{"info", "-fs", "iso", img},
+		{"info", "-offset", "0", img},
+		{"ls", img},
+	} {
+		if code := run(args[0], args[1:]...); code != subcmd.ExitFailure {
+			t.Errorf("%v = %d; want ExitFailure", args, code)
+		}
+	}
 }
 
 // One binary reads every format: the format is a property of the disk, and the

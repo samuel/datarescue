@@ -79,6 +79,11 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 		}
 		im, err := diskimage.Open(path, opts)
 		if err != nil {
+			// A Wii disc is not a missing ISO, FAT or ext2 volume. Say what it
+			// is before repeating diskimage's generic answer.
+			if werr := unsupportedWii(path, err); werr != nil {
+				return d, nil, nil, werr
+			}
 			if errors.Is(err, diskimage.ErrNotFound) {
 				// -fs specified the format, so say that this image does not
 				// hold one rather than repeating diskimage's generic answer.
@@ -100,6 +105,11 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 	}
 	im, err := diskimage.Open(path, opts)
 	if err != nil {
+		// Check for a Wii disc which isn't supported. This provides
+		// a clearer error.
+		if werr := unsupportedWii(path, err); werr != nil {
+			return nil, nil, nil, werr
+		}
 		// A driver that could not decide outranks "found nothing": the bytes
 		// it needed are gone, and saying no filesystem is here would be a
 		// different and much worse claim.
@@ -133,9 +143,23 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 			case No:
 			}
 		}
+		source := im.Source
+		// Nothing at the offset the operator named. The image itself may still
+		// be a Wii disc, which is a more useful answer than "no volume here".
+		// The synthesized NotFoundError keeps the map reachable, as the same
+		// failure from diskimage.Open would.
+		cause := &diskimage.NotFoundError{
+			MapPath: im.MapPath,
+			Blocks:  im.Blocks,
+			Size:    im.Size,
+			Err:     fmt.Errorf("%w: no filesystem at %s", diskimage.ErrNotFound, source),
+		}
 		im.Close() //nolint:errcheck // read-only
+		if werr := unsupportedWii(path, cause); werr != nil {
+			return nil, nil, nil, werr
+		}
 		return nil, nil, nil, fmt.Errorf("%s: no %s volume at %s; %s",
-			path, orList(driverNames(drivers)), im.Source, hint(drivers))
+			path, orList(driverNames(drivers)), source, hint(drivers))
 	}
 	return p.hit, im, p.hint, nil
 }
