@@ -71,7 +71,16 @@ type Image struct {
 	// the image is data or a hole the rescue never filled.
 	MapPath string
 	Blocks  []ddrescue.Block
-	closer  io.Closer
+	// Issues is what reading the partition table found wrong with it.
+	Issues []Issue
+	closer io.Closer
+}
+
+// Issue is a finding about the partition table.
+type Issue struct {
+	Text string
+	// Damage marks a problem with the medium, as opposed to a remark.
+	Damage bool
 }
 
 // Unrecovered returns the parts of an image byte range the map does not mark
@@ -118,6 +127,10 @@ var ErrNotFound = errors.New("diskimage: no filesystem found in image")
 // the table has to be read before anyone can know.
 var ErrNoSuchPartition = errors.New("diskimage: partition not present in the partition table")
 
+// ErrOffsetPastEnd reports an offset the image does not reach, which like
+// ErrNoSuchPartition is a mistake on the command line.
+var ErrOffsetPastEnd = errors.New("diskimage: offset is past the end of the image")
+
 // NotFoundError carries the rescue map alongside the failure to find a
 // filesystem. The map often explains the failure: a volume descriptor or boot
 // sector that was never recovered is exactly the case where nothing can be
@@ -131,7 +144,9 @@ type NotFoundError struct {
 	Blocks  []ddrescue.Block
 	// Size is the image's length, so the caller can measure the damage over it.
 	Size int64
-	Err  error
+	// Issues is what reading the partition table found wrong with it.
+	Issues []Issue
+	Err    error
 }
 
 func (e *NotFoundError) Error() string { return e.Err.Error() }
@@ -198,6 +213,16 @@ func OpenReaderAt(ra io.ReaderAt, size int64, opts Options) (*Image, error) {
 	return im, nil
 }
 
+// tableError carries the partition table's issues with the failure to find a
+// filesystem through it.
+type tableError struct {
+	issues []Issue
+	err    error
+}
+
+func (e *tableError) Error() string { return e.err.Error() }
+func (e *tableError) Unwrap() error { return e.err }
+
 // is86F reports whether the image starts with the 86F signature.
 func is86F(ra io.ReaderAt) bool {
 	var magic [4]byte
@@ -212,7 +237,11 @@ func notFound(err error, raw io.ReaderAt, mapPath string, blocks []ddrescue.Bloc
 	if !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	return &NotFoundError{MapPath: mapPath, Blocks: blocks, Size: size, Err: compressedHint(raw, err)}
+	nf := &NotFoundError{MapPath: mapPath, Blocks: blocks, Size: size, Err: compressedHint(raw, err)}
+	if te, ok := errors.AsType[*tableError](err); ok {
+		nf.Issues = te.issues
+	}
+	return nf
 }
 
 // compressedHint adds a hint to err when an image that held nothing
@@ -228,6 +257,9 @@ func compressedHint(ra io.ReaderAt, err error) error {
 
 func locate(r io.ReadSeeker, closer io.Closer, size int64, opts Options) (*Image, error) {
 	if opts.Offset >= 0 {
+		if opts.Offset >= size {
+			return nil, fmt.Errorf("%w: %d of %d bytes", ErrOffsetPastEnd, opts.Offset, size)
+		}
 		return &Image{Reader: r, Offset: opts.Offset, Size: size, Source: fmt.Sprintf("offset %d", opts.Offset), closer: closer}, nil
 	}
 	accept := opts.Accept
@@ -332,6 +364,11 @@ func locateAPM(r io.ReadSeeker, ra io.ReaderAt, closer io.Closer, size int64,
 		return nil, fmt.Errorf("diskimage: reading the Apple partition map: %w", err)
 	}
 
+	issues := make([]Issue, 0, len(m.Issues))
+	for _, is := range m.Issues {
+		issues = append(issues, Issue{Text: "Apple partition map: " + is.String(), Damage: is.Damage})
+	}
+
 	// The number is the entry's position in the map, which is its block, so
 	// what a listing prints is what an operator types. Numbering only the
 	// entries that could hold a filesystem would produce numbers the disk does
@@ -343,7 +380,14 @@ func locateAPM(r io.ReadSeeker, ra io.ReaderAt, closer io.Closer, size int64,
 			if e.Index != opts.Partition {
 				continue
 			}
-			return apmImage(r, closer, e), nil
+			return apmImage(r, closer, e, issues), nil
+		}
+		for _, is := range m.Issues {
+			if is.Block == opts.Partition {
+				// The map has the entry and it is unusable, so asking for it was
+				// not a mistake.
+				return nil, fmt.Errorf("diskimage: partition %d cannot be located: %s", opts.Partition, is)
+			}
 		}
 		return nil, fmt.Errorf("%w: partition %d of %d in the Apple partition map",
 			ErrNoSuchPartition, opts.Partition, len(m.Entries))
@@ -359,10 +403,13 @@ func locateAPM(r io.ReadSeeker, ra io.ReaderAt, closer io.Closer, size int64,
 			continue
 		}
 		if accept(r, e.Offset()) {
-			return apmImage(r, closer, e), nil
+			return apmImage(r, closer, e, issues), nil
 		}
 	}
-	return nil, fmt.Errorf("%w: the Apple partition map lists no partition holding one", ErrNotFound)
+	return nil, &tableError{
+		issues: issues,
+		err:    fmt.Errorf("%w: the Apple partition map lists no partition holding one", ErrNotFound),
+	}
 }
 
 // apmImage describes a filesystem found in an Apple partition.
@@ -370,7 +417,7 @@ func locateAPM(r io.ReadSeeker, ra io.ReaderAt, closer io.Closer, size int64,
 // Size is the partition's own length and not the image's, which HFS depends on:
 // its spare master directory block sits two logical blocks from the end of the
 // volume, and no field inside the volume says where that is.
-func apmImage(r io.ReadSeeker, closer io.Closer, e *apm.Entry) *Image {
+func apmImage(r io.ReadSeeker, closer io.Closer, e *apm.Entry, issues []Issue) *Image {
 	source := fmt.Sprintf("Apple partition %d (%s", e.Index, apm.TypeDescription(e.TypeName()))
 	if name := e.PartName(); name != "" {
 		source += fmt.Sprintf(", %q", name)
@@ -380,6 +427,7 @@ func apmImage(r io.ReadSeeker, closer io.Closer, e *apm.Entry) *Image {
 		Offset: e.Offset(),
 		Size:   e.Offset() + e.Size(),
 		Source: source + ")",
+		Issues: issues,
 		closer: closer,
 	}
 }

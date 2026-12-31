@@ -43,6 +43,13 @@ type Options struct {
 	Mode   Mode
 }
 
+var (
+	// ErrNotFound reports a path the archive's file list does not hold.
+	ErrNotFound = errors.New("qic: not found in the archive")
+	// ErrNoSuchVolume reports a volume number the volume table does not hold.
+	ErrNoSuchVolume = errors.New("qic: no such volume")
+)
+
 // Archive is an opened archive.
 type Archive struct {
 	diags diagnostics
@@ -109,9 +116,9 @@ func (a *Archive) open() error {
 	}
 
 	a.volume = 0
-	if a.opts.Volume > 0 {
-		if a.opts.Volume > len(a.volumes) {
-			return fmt.Errorf("qic: volume %d was asked for but the archive holds %d", a.opts.Volume, len(a.volumes))
+	if a.opts.Volume != 0 {
+		if a.opts.Volume < 0 || a.opts.Volume > len(a.volumes) {
+			return fmt.Errorf("%w: %d was asked for but the archive holds %d", ErrNoSuchVolume, a.opts.Volume, len(a.volumes))
 		}
 		a.volume = a.opts.Volume - 1
 	}
@@ -162,11 +169,11 @@ func (a *Archive) loadFiles(v Volume) {
 		if a.opts.Mode == ModeCatalog {
 			return
 		}
-		a.diags.add(DiagDataScan, "the catalog yielded no file, so the data region was scanned for records instead")
+		a.diags.add(DiagCatalogUnreadable, "the catalog yielded no file, so the data region was scanned for records instead")
 	}
 	files, err := a.scanData()
 	if err != nil {
-		a.diags.add(DiagDataScan, "the data region could not be scanned: %v", err)
+		a.diags.add(DiagScanIncomplete, "the data region could not be scanned: %v", err)
 		return
 	}
 	a.files, a.scanned = files, true

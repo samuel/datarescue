@@ -443,6 +443,7 @@ func (v *Volume) WalkCatalog(fn func(CatalogRecords) error) ([]CatalogIssue, err
 
 	// Follow the leaf chain.
 	chainOK := true
+	var last uint32
 	for currentNode := btHead.FirstLeafNode; currentNode != 0; {
 		if _, seen := w.visited[currentNode]; seen {
 			w.issue(currentNode, errors.New("hfs: leaf chain loops"))
@@ -458,7 +459,15 @@ func (v *Volume) WalkCatalog(fn func(CatalogRecords) error) ([]CatalogIssue, err
 		if w.stopErr != nil {
 			return w.issues, w.stopErr
 		}
-		currentNode = next
+		last, currentNode = currentNode, next
+	}
+
+	// A node whose link was lost ends the chain as cleanly as the real last one,
+	// so the header's own figures say whether it was.
+	if chainOK && (last != btHead.LastLeafNode || w.leafRecords < uint64(btHead.LeafRecordCount)) {
+		w.issue(last, fmt.Errorf("hfs: the leaf chain ends at node %d after %d records, where the catalog header records node %d and %d",
+			last, w.leafRecords, btHead.LastLeafNode, btHead.LeafRecordCount))
+		chainOK = false
 	}
 
 	// Something broke the chain: sweep the rest of the tree for leaf nodes so
@@ -468,16 +477,26 @@ func (v *Volume) WalkCatalog(fn func(CatalogRecords) error) ([]CatalogIssue, err
 	// allocates a node buffer and a visited entry, so the catalog's own size is
 	// the bound: the tree cannot hold more nodes than the file has room for.
 	if !chainOK {
+		var unread int
 		for n := uint32(1); n < v.catalogNodeCount(nodeSize, btHead.TotalNodeCount); n++ {
 			if _, seen := w.visited[n]; seen {
 				continue
 			}
 			if _, err := w.node(n); err != nil {
-				continue // not a readable leaf; nothing to recover here
+				if !errors.Is(err, errNotLeaf) {
+					unread++
+					if unread <= maxSweepIssues {
+						w.issue(n, err)
+					}
+				}
+				continue
 			}
 			if w.stopErr != nil {
 				return w.issues, w.stopErr
 			}
+		}
+		if unread > maxSweepIssues {
+			w.issue(0, fmt.Errorf("hfs: and %d more catalog nodes that would not read", unread-maxSweepIssues))
 		}
 	}
 	return w.issues, nil
@@ -490,7 +509,15 @@ type catalogWalker struct {
 	visited  map[uint32]struct{}
 	issues   []CatalogIssue
 	stopErr  error
+	// leafRecords counts the records the leaves read so far declare.
+	leafRecords uint64
 }
+
+// errNotLeaf reports a catalog node that read and is not a leaf.
+var errNotLeaf = errors.New("hfs: not a leaf node")
+
+// maxSweepIssues caps the unreadable nodes a sweep reports one by one.
+const maxSweepIssues = 16
 
 func (w *catalogWalker) issue(node uint32, err error) {
 	w.issues = append(w.issues, CatalogIssue{Node: node, Err: err})
@@ -511,8 +538,9 @@ func (w *catalogWalker) node(nodeNum uint32) (uint32, error) {
 		return 0, fmt.Errorf("hfs: read node %d descriptor: %w", nodeNum, err)
 	}
 	if desc.NodeType != BTreeNodeTypeLeaf {
-		return 0, fmt.Errorf("hfs: expected leaf node at %d, got %s", nodeNum, desc.NodeType)
+		return 0, fmt.Errorf("%w: node %d is %s", errNotLeaf, nodeNum, desc.NodeType)
 	}
+	w.leafRecords += uint64(desc.RecordCount)
 
 	recs := w.records(nodeNum, node, desc)
 	if !recs.empty() {

@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `1steptool` does not use a disk of another backup, and `extract` exits 3 when
   given one.
 - `ddrescue.NewReader` returns an error for overlapping blocks.
+- Damage noticed while opening a volume or archive, or while reading a file, now
+  counts in `verify` and `extract`, which exit 1 for it.
+- A path that is not found exits 3 when the whole index could be read and 1 when
+  part of it was lost, in every tool.
+- `qictool extract` and `verify` take paths as arguments, and the commands that
+  take none refuse them.
+- Bad `-fat-policy`, `-tz`, `-sector-size` and `qictool -volume` values, and an
+  `-offset` past the end of the image, exit 2.
+- `cuetool export -tracks` exits 3 when a named track does not exist.
+- `cuetool verify -json` has `partial_last_sector`, `missing_sectors` and
+  `notes`.
+- `extfs.FS.Diagnostics` returns `[]extfs.Diagnostic`.
 
 ### Fixed
 
@@ -43,4 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `disctool`: unreadable data sectors before an audio track, and unreadable
   pregap sectors, were recorded as recovered; audio track boundaries in the cue
   sheet were wrong; on macOS a short read counted as a whole sector.
+- `fstool verify` did not read resource forks.
+- `fstool`: damage to an Apple partition map was not shown, a partition whose map
+  entry was lost was reported as a usage error, and `-fs` hid that a volume
+  descriptor was never recovered.
+- ISO 9660, HFS and ext2/ext3: a damaged directory sector, a catalog chain cut
+  short, and an entry whose inode was emptied were not reported.
+- `cuetool verify`: a truncated BIN was reported clean, one damaged sector header
+  marked its whole track, every Apple disc exited 1 for its driver partitions,
+  and what kept a filesystem from being found was not printed.
+- `1steptool catalog` and `qictool decompress -o -` exit 1 for damage, not 3.
+- A path given twice to `fstool extract` failed the run.
 - A ddrescue map listing no blocks is no longer treated as no map.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,6 +32,7 @@ func runCatalog(args []string) int {
 			fs.BoolVar(&list, "l", false, "list the members instead of writing them")
 		},
 		func(a *onestep.Archive, _ []string) int {
+			reportDiagnostics("catalog", a)
 			members := a.Members()
 			if len(members) == 0 {
 				fmt.Fprintf(os.Stderr, "%s catalog: the catalog directory could not be read, so its members cannot be named\n", tool)
@@ -47,6 +49,7 @@ func runCatalog(args []string) int {
 				return subcmd.ExitFailure
 			}
 			var written int
+			var st subcmd.Status
 			var failed int
 			var bytes int64
 			for _, m := range members {
@@ -54,20 +57,28 @@ func runCatalog(args []string) int {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "%s catalog: %s\n", tool, err)
 					failed++
+					st.Failed()
 					continue
 				}
 				out, err := xio.Create(outPath, force, inputs(a)...)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "%s catalog: %s\n", tool, err)
 					failed++
+					st.Failed()
 					continue
 				}
-				n, copyErr := io.Copy(out, a.OpenMember(m))
+				src := &readErr{r: a.OpenMember(m)}
+				n, copyErr := io.Copy(out, src)
 				bytes += n
 				if err := xio.CloseAfter(out, copyErr); err != nil {
 					fmt.Fprintf(os.Stderr, "%s catalog: %s: recovered %d of %d bytes before failing: %s\n",
 						tool, m.Name, n, m.Size, err)
 					failed++
+					if src.err != nil && errors.Is(err, src.err) {
+						st.Degraded()
+					} else {
+						st.Failed()
+					}
 					continue
 				}
 				written++
@@ -79,11 +90,23 @@ func runCatalog(args []string) int {
 				fmt.Fprintf(os.Stderr, "; %d failed", failed)
 			}
 			fmt.Fprintln(os.Stderr)
-			if failed > 0 {
-				return subcmd.ExitFailure
-			}
-			return subcmd.ExitOK
+			return st.Code()
 		})(args)
+}
+
+// readErr keeps the error a read ended with, which tells damage to the backup
+// from an output that could not be written.
+type readErr struct {
+	r   io.Reader
+	err error
+}
+
+func (e *readErr) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF { //nolint:errorlint // only a bare io.EOF is a clean end
+		e.err = err
+	}
+	return n, err
 }
 
 // runDBF reads a dBase table on its own, which covers both a member written

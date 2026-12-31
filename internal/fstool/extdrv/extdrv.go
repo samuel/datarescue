@@ -157,7 +157,7 @@ func (v *volume) Diagnostics() []fstool.Diagnostic {
 	v.drained = len(all)
 	out := make([]fstool.Diagnostic, 0, len(fresh))
 	for _, d := range fresh {
-		out = append(out, fstool.Diagnostic{Kind: "open", Text: d})
+		out = append(out, fstool.Diagnostic{Kind: "open", Damage: d.Damage, Text: d.Text})
 	}
 	return out
 }

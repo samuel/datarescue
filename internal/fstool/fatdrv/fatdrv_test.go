@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"samuelks.com/datarescue/fat"
 	"samuelks.com/datarescue/internal/fstool"
 	"samuelks.com/datarescue/internal/testfat"
 )
@@ -123,11 +122,11 @@ func TestLookupSeparatesNotFoundFromAReadFailure(t *testing.T) {
 		t.Errorf("size = %d; want %d", e.Size, soundSize)
 	}
 
-	if _, err := vol.Lookup("NOPE.TXT"); !errors.Is(err, fat.ErrNotFound) {
-		t.Errorf("Lookup of an absent file = %v; want fat.ErrNotFound", err)
+	if _, err := vol.Lookup("NOPE.TXT"); !errors.Is(err, fstool.ErrNotFound) {
+		t.Errorf("Lookup of an absent file = %v; want fstool.ErrNotFound", err)
 	}
-	if _, err := vol.Lookup("SUB/NOPE.TXT"); !errors.Is(err, fat.ErrNotFound) {
-		t.Errorf("Lookup of an absent nested file = %v; want fat.ErrNotFound", err)
+	if _, err := vol.Lookup("SUB/NOPE.TXT"); !errors.Is(err, fstool.ErrNotFound) {
+		t.Errorf("Lookup of an absent nested file = %v; want fstool.ErrNotFound", err)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"samuelks.com/datarescue/ddrescue"
@@ -116,5 +117,43 @@ func TestLogicalBlockSize(t *testing.T) {
 	}
 	if got := onlyEntry(t, r); got.Size != 13 {
 		t.Errorf("the volume did not read past a damaged block size: %+v", got)
+	}
+}
+
+// Damage inside a directory sector that read must not pass for an empty
+// directory.
+func TestDamagedDirectoryRecordsAreReported(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		edit  func(sector []byte, file int)
+		files int
+		want  string
+	}{
+		{"sound", func([]byte, int) {}, 1, ""},
+		{"zeroed sector", func(s []byte, _ int) { clear(s) }, 0, "does not start with a record"},
+		{"record with no name", func(s []byte, f int) { s[f+32] = 0 }, 0, "damaged record"},
+		{"name longer than its record", func(s []byte, f int) { s[f+32] = 200 }, 0, "damaged record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newISOBuilder()
+			b.buildSetTerminator(b.alloc())
+			root, data := b.alloc(), b.alloc()
+			copy(b.sector(data), "file contents")
+			sec := b.sector(root)
+			file := putDirRecord(sec, 0, uint32(root), 2048, true, []byte{0})
+			putDirRecord(sec, file, uint32(data), 13, false, []byte("FILE.TXT;1"))
+			tc.edit(sec, file)
+			b.buildPVD(uint32(root), 2048, "DAMAGED")
+			r := openBuilt(t, b)
+			var files int
+			if err := r.Walk(func(DirEntry) error { files++; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			issues := strings.Join(r.Issues(), "\n")
+			if files != tc.files || (tc.want == "") != (issues == "") || !strings.Contains(issues, tc.want) {
+				t.Errorf("%d files, issues %q; want %d and %q", files, issues, tc.files, tc.want)
+			}
+		})
 	}
 }

@@ -32,6 +32,13 @@ func (s *selection) register(fs *flag.FlagSet) {
 	fs.Var(&s.paths, "path", "restrict to this path in the backup, or to the tree under it (repeatable)")
 }
 
+// add selects paths given as arguments, which mean the same as -path.
+func (s *selection) add(paths []string) {
+	for _, p := range paths {
+		s.paths = append(s.paths, normalize(p))
+	}
+}
+
 func (s *selection) wants(p string) bool {
 	if len(s.paths) == 0 {
 		return true
@@ -62,7 +69,8 @@ func runExtract(args []string) int {
 		fs.BoolVar(&verbose, "v", false, "print each file as it is written")
 	}
 	return withArchive("extract", "Restores files to a directory or an archive.", setup,
-		func(a *qic.Archive, _ []string) int {
+		func(a *qic.Archive, paths []string) int {
+			sel.add(paths)
 			sink, err := flags.Open(a.Source().Path, a.Source().Map)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s extract: %s\n", tool, err)
@@ -73,6 +81,9 @@ func runExtract(args []string) int {
 			run := extractrun.New(tool, "extract", sink)
 			run.Verbose = verbose
 			run.RequireSelection = true
+			if extractrun.Diagnostics(run, a.Diagnostics(), diagKind) {
+				run.Incomplete()
+			}
 
 			for i := range a.Files() {
 				f := &a.Files()[i]
@@ -93,6 +104,7 @@ func runExtract(args []string) int {
 						r.Fill(l)
 						return r, nil
 					})
+				extractrun.Diagnostics(run, a.Diagnostics(), diagKind)
 			}
 			return run.Finish([]string{a.Source().Path})
 		})(args)
@@ -108,7 +120,9 @@ func runVerify(args []string) int {
 		fs.BoolVar(&verbose, "v", false, "print each file as it is checked")
 	}
 	return withArchive("verify", "Reads every file through without writing and reports what is damaged.", setup,
-		func(a *qic.Archive, _ []string) int {
+		func(a *qic.Archive, paths []string) int {
+			sel.add(paths)
+			damaged := reportDiagnostics("verify", a)
 			var checked, bad, unreachable int
 			var bytes int64
 			for i := range a.Files() {
@@ -151,15 +165,17 @@ func runVerify(args []string) int {
 			if len(segs) > 0 {
 				fmt.Printf("%d segment(s) could not be placed: %s\n", len(segs), summarize(segs))
 			}
-			reportDiagnostics("verify", a)
+			if reportDiagnostics("verify", a) {
+				damaged = true
+			}
 
 			// Each of these is a finding about the archive, which is what
 			// verify reports.
 			var st subcmd.Status
-			if bad+unreachable+len(segs)+len(short) > 0 {
+			if damaged || bad+unreachable+len(segs)+len(short) > 0 {
 				st.Degraded()
 			}
-			if checked == 0 {
+			if checked == 0 && !damaged {
 				// A -path that matched nothing means the command line is wrong
 				// about the archive, not a finding about it; extract exits the
 				// same way through RequireSelection.

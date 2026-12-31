@@ -150,13 +150,7 @@ func VerifyBIN(src *Source, tracks []CueTrack) (*VerifyResult, error) {
 
 	ra := src.Raw()
 	buf := make([]byte, sectorSize)
-	// MSF continuity is judged against an anchor taken from the first readable
-	// data sector of each track: sector i should carry msfAnchor+(i-anchorAt).
-	// Anchoring rather than comparing with the previous sector means a single
-	// corrupt MSF is reported once instead of twice, and an audio track — which
-	// carries no MSF at all — cannot make the next data sector look wrong.
-	var msfAnchor, anchorAt int64
-	var haveAnchor bool
+	var msf msfSequence
 	curTrack := -1
 	mapCursor := &mapScanner{blocks: blocks}
 
@@ -183,30 +177,13 @@ func VerifyBIN(src *Source, tracks []CueTrack) (*VerifyResult, error) {
 			// A sector the map never recovered has no sync pattern and no
 			// address, since its bytes were never read off the disc. Counting
 			// it would report the same damage again as a (worse) structural
-			// fault of the BIN, and anchoring the track's MSF on it would make
-			// every later sector look wrong. Its EDC is still compared below,
+			// fault of the BIN. Its EDC is still compared below,
 			// because that is what tells a stale map from a real loss.
 
 			// Sync pattern: bytes 0–11 must equal 00 FF×10 00.
 			if !state.MapBad && !bytes.Equal(buf[:12], syncPattern[:]) {
 				state.BadSync = true
 				result.BadSync++
-			}
-
-			// MSF sequence: bytes 12–14 hold this sector's absolute position in BCD.
-			if trackOf[i] != curTrack {
-				curTrack = trackOf[i]
-				haveAnchor = false
-			}
-			absLBA := cdrom.MSFToLBA(bcdToDec(buf[12]), bcdToDec(buf[13]), bcdToDec(buf[14]))
-			switch {
-			case state.MapBad:
-				// no address to read, and none to anchor the track on
-			case !haveAnchor:
-				msfAnchor, anchorAt, haveAnchor = absLBA, i, true
-			case absLBA != msfAnchor+(i-anchorAt):
-				state.BadMSF = true
-				result.BadMSF++
 			}
 
 			// EDC: for MODE1 sectors recompute CRC-32/CD and compare it with
@@ -225,10 +202,72 @@ func VerifyBIN(src *Source, tracks []CueTrack) (*VerifyResult, error) {
 					}
 				}
 			}
+
+			// MSF sequence: bytes 12–14 hold this sector's absolute position in
+			// BCD. A sector the map calls bad has no address to read.
+			if trackOf[i] != curTrack {
+				msf.judge(result)
+				curTrack = trackOf[i]
+			}
+			if !state.MapBad {
+				absLBA := cdrom.MSFToLBA(bcdToDec(buf[12]), bcdToDec(buf[13]), bcdToDec(buf[14]))
+				msf.add(i, absLBA, !state.BadSync && !state.BadEDC)
+			}
 		}
 	}
+	msf.judge(result)
 
 	return result, nil
+}
+
+// msfSequence checks that the sectors of one track carry consecutive addresses.
+//
+// In a sound track every address differs from the sector's position in the BIN
+// by the same amount. The amount most sectors agree on is taken as the track's,
+// so a damaged header is reported as one sector however early in the track it
+// is, and an audio track, which carries no addresses, cannot affect the next.
+type msfSequence struct {
+	sectors []int64
+	shifts  []int64
+	// trusted counts the shifts of sectors whose sync pattern and EDC are good,
+	// and all those of every sector, for a track with no such sector.
+	trusted, all map[int64]int
+}
+
+func (m *msfSequence) add(sector, absLBA int64, trusted bool) {
+	if m.all == nil {
+		m.trusted, m.all = make(map[int64]int), make(map[int64]int)
+	}
+	shift := absLBA - sector
+	m.sectors = append(m.sectors, sector)
+	m.shifts = append(m.shifts, shift)
+	m.all[shift]++
+	if trusted {
+		m.trusted[shift]++
+	}
+}
+
+// judge marks the track's sectors that are out of sequence and starts over.
+func (m *msfSequence) judge(result *VerifyResult) {
+	votes := m.trusted
+	if len(votes) == 0 {
+		votes = m.all
+	}
+	var want int64
+	var most int
+	// In sector order, so a tie goes to the earlier sector.
+	for _, shift := range m.shifts {
+		if votes[shift] > most {
+			want, most = shift, votes[shift]
+		}
+	}
+	for i, shift := range m.shifts {
+		if shift != want {
+			result.Sectors[m.sectors[i]].BadMSF = true
+			result.BadMSF++
+		}
+	}
+	*m = msfSequence{}
 }
 
 // bcdToDec decodes one packed-BCD byte. The result is at most 165, so it fits

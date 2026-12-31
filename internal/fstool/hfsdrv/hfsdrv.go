@@ -38,6 +38,12 @@ func (d *Driver) Flags(fs *fstool.FlagSet) {
 		"the zone the disk's clock was set to, for its timestamps (default UTC)")
 }
 
+// ValidateFlags checks the zone name.
+func (d *Driver) ValidateFlags() error {
+	_, err := d.location()
+	return err
+}
+
 // location resolves the zone the timestamps are read in.
 //
 // HFS records local wall-clock seconds and no zone, so UTC is the default: it
@@ -255,7 +261,11 @@ func (vo *volume) Diagnostics() []fstool.Diagnostic {
 	ds := vo.v.Diagnostics()
 	out := make([]fstool.Diagnostic, 0, len(ds))
 	for _, d := range ds {
-		out = append(out, fstool.Diagnostic{Kind: string(d.Kind), Damage: true, Text: d.String()})
+		out = append(out, fstool.Diagnostic{
+			Kind:   string(d.Kind),
+			Damage: d.Damage(),
+			Text:   d.String(),
+		})
 	}
 	return out
 }

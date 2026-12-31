@@ -27,15 +27,21 @@ func mappedImage(t *testing.T, o testfat.Options, badOff, badLen int64) (string,
 	if err := os.WriteFile(image, im.Data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	writeHoleMap(t, image, int64(len(im.Data)), badOff, badLen)
+	return image, im
+}
+
+// writeHoleMap writes the map beside an image, marking one range unrecovered.
+func writeHoleMap(t *testing.T, image string, size, badOff, badLen int64) {
+	t.Helper()
 	var b strings.Builder
 	b.WriteString("# Mapfile. Created by a test.\n0x00000000     +               1\n#      Start        Size  Status\n")
 	fmt.Fprintf(&b, "0x%08x  0x%08x  +\n", 0, badOff)
 	fmt.Fprintf(&b, "0x%08x  0x%08x  -\n", badOff, badLen)
-	fmt.Fprintf(&b, "0x%08x  0x%08x  +\n", badOff+badLen, int64(len(im.Data))-badOff-badLen)
+	fmt.Fprintf(&b, "0x%08x  0x%08x  +\n", badOff+badLen, size-badOff-badLen)
 	if err := os.WriteFile(image+".map", []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return image, im
 }
 
 // withSubdir is a volume whose root holds one subdirectory with one file.

@@ -50,6 +50,10 @@ type Diagnostic struct {
 	Message string
 }
 
+// Damage reports whether it is a problem with the medium. A volume with no
+// fragmented file needs no extents overflow file, so the lack of one is not.
+func (d Diagnostic) Damage() bool { return d.Kind != DiagNoExtentsOverflow }
+
 func (d Diagnostic) String() string { return d.Message }
 
 // diag records a finding.

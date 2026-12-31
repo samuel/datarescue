@@ -50,6 +50,14 @@ func (p *prober) accept(r io.ReadSeeker, off int64) bool {
 	return false
 }
 
+// undecided is the error for a detection that failed where a driver could not
+// read what it needed. The map explains why the filesystem could not be
+// located, so diskimage's own error, which carries it, is kept.
+func (p *prober) undecided(path string, err error) error {
+	d := p.damaged[0]
+	return fmt.Errorf("%s: could not determine whether this is %s: %w: %w", path, d.driver.Name(), d.err, err)
+}
+
 // Detect locates the volume and the driver that reads it. force is the -fs
 // value, empty to probe.
 //
@@ -67,11 +75,12 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 			return nil, nil, nil, subcmd.Usage(fmt.Errorf("-fs %q: unknown filesystem; %s", cf.FS, formatList(drivers)))
 		}
 		opts := cf.options()
+		p := &prober{drivers: []Driver{d}}
 		// With an offset or partition given, the operator has said where the
 		// volume is and the probe could only disagree. Without one, the probe
 		// locates the volume, narrowed to the partition types this format uses.
 		if cf.Offset < 0 && cf.Partition == 0 {
-			opts.Accept = func(r io.ReadSeeker, off int64) bool { return d.Probe(r, off).Kind == Yes }
+			opts.Accept = p.accept
 			opts.PartitionMatches = d.PartitionMatches
 			if m, ok := d.(APMMatcher); ok {
 				opts.APMPartitionMatches = m.APMPartitionMatches
@@ -84,6 +93,9 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 			if werr := unsupportedWii(path, err); werr != nil {
 				return d, nil, nil, werr
 			}
+			if len(p.damaged) > 0 {
+				return d, nil, nil, p.undecided(path, err)
+			}
 			if errors.Is(err, diskimage.ErrNotFound) {
 				// -fs specified the format, so say that this image does not
 				// hold one rather than repeating diskimage's generic answer.
@@ -92,7 +104,7 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 			}
 			return d, nil, nil, wrapOpen(path, err)
 		}
-		return d, im, nil, nil
+		return d, im, p.hint, nil
 	}
 
 	p := &prober{drivers: drivers}
@@ -114,12 +126,7 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 		// it needed are gone, and saying no filesystem is here would be a
 		// different and much worse claim.
 		if len(p.damaged) > 0 {
-			d := p.damaged[0]
-			// The map explains why the filesystem could not be located, so it
-			// is kept with the verdict rather than dropped with diskimage's
-			// answer.
-			return nil, nil, nil, fmt.Errorf("%s: could not determine whether this is %s: %w: %w",
-				path, d.driver.Name(), d.err, err)
+			return nil, nil, nil, p.undecided(path, err)
 		}
 		// No driver claimed any offset diskimage offered. That is the probe's
 		// answer, not diskimage's, so say what the operator can do about it and
@@ -170,7 +177,7 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 // problem with the image.
 func wrapOpen(path string, err error) error {
 	switch {
-	case errors.Is(err, diskimage.ErrNoSuchPartition):
+	case errors.Is(err, diskimage.ErrNoSuchPartition), errors.Is(err, diskimage.ErrOffsetPastEnd):
 		return subcmd.Usage(err)
 	case errors.Is(err, diskimage.ErrNotFound):
 		return fmt.Errorf("%s: %w", path, err)
@@ -238,6 +245,17 @@ type Context struct {
 	Flags *FlagSet
 	// Tool and Command identify the run, for message prefixes.
 	Tool, Command string
+	// Opening is what the volume noticed while it was opened. A command that
+	// judges the medium counts it with its own findings.
+	Opening []Diagnostic
+}
+
+// printOpening writes what opening the volume noticed to stderr, for a command
+// that does not put it in a report of its own.
+func (c *Context) printOpening() {
+	for _, d := range c.Opening {
+		c.Errorf("%s", d)
+	}
 }
 
 // Errorf prints one operator-facing message, prefixed the way every tool here
@@ -285,15 +303,30 @@ func Dispatch(tool string, cmd Command, drivers func() []Driver) func([]string) 
 			return subcmd.ExitUsage
 		}
 
+		for _, d := range ds {
+			v, ok := d.(FlagValidator)
+			if !ok {
+				continue
+			}
+			if err := v.ValidateFlags(); err != nil {
+				fmt.Fprintf(os.Stderr, "%s %s: %s\n", tool, cmd.Name, err) //nolint:errcheck // stderr
+				return subcmd.ExitUsage
+			}
+		}
+
 		path := fset.Arg(0)
 		drv, im, hint, err := Detect(path, &cf, ds)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s %s: %s\n", tool, cmd.Name, err) //nolint:errcheck // stderr
 			// The map explains why a volume could not be located, so it is
 			// still reported. This is the case the map exists for.
-			var nf *diskimage.NotFoundError
-			if errors.As(err, &nf) && nf.MapPath != "" {
-				printMapInfo(os.Stderr, nf.MapPath, nf.Blocks, 0, nf.Size, "")
+			if nf, ok := errors.AsType[*diskimage.NotFoundError](err); ok {
+				for _, is := range nf.Issues {
+					fmt.Fprintf(os.Stderr, "%s %s: %s\n", tool, cmd.Name, is.Text) //nolint:errcheck // stderr
+				}
+				if nf.MapPath != "" {
+					printMapInfo(os.Stderr, nf.MapPath, nf.Blocks, 0, nf.Size, "")
+				}
 			}
 			return subcmd.ExitFor(err)
 		}
@@ -320,9 +353,10 @@ func Dispatch(tool string, cmd Command, drivers func() []Driver) func([]string) 
 		// Drained here rather than at the first read: Diagnostics clears the
 		// list, and one left pending would be reported against whichever file
 		// is read next.
-		for _, d := range vol.Diagnostics() {
-			c.Errorf("%s", d)
+		for _, is := range im.Issues {
+			c.Opening = append(c.Opening, Diagnostic{Kind: "partition table", Damage: is.Damage, Text: is.Text})
 		}
+		c.Opening = append(c.Opening, vol.Diagnostics()...)
 		return cmd.Run(c)
 	}
 }

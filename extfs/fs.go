@@ -20,18 +20,28 @@ type FS struct {
 	// as falling back to a backup superblock or descriptor table. It is written
 	// only from Open, before the handle has been given to anyone, so
 	// Diagnostics is safe to call without taking mu.
-	diags []string
+	diags []Diagnostic
 }
+
+// Diagnostic is a non-fatal problem noticed while opening the filesystem.
+type Diagnostic struct {
+	Text string
+	// Damage marks a problem with the medium. A volume that was not unmounted
+	// cleanly is worth a remark but has lost nothing.
+	Damage bool
+}
+
+func (d Diagnostic) String() string { return d.Text }
 
 // Diagnostics returns the non-fatal problems noticed while opening the
 // filesystem. They are returned as data rather than logged, so a caller can
 // render or serialize them. Nothing appends to them after Open returns.
-func (fs *FS) Diagnostics() []string { return fs.diags }
+func (fs *FS) Diagnostics() []Diagnostic { return fs.diags }
 
-// diag records a non-fatal finding. Only Open and the calls beneath it reach
+// diag records damage that Open worked around. Only Open and the calls beneath it reach
 // it, so the slice needs no lock; see the field comment.
 func (fs *FS) diag(format string, args ...any) {
-	fs.diags = append(fs.diags, fmt.Sprintf(format, args...))
+	fs.diags = append(fs.diags, Diagnostic{Text: fmt.Sprintf(format, args...), Damage: true})
 }
 
 // Open parses the ext2/ext3 filesystem at byte offset off within r; off is the
@@ -68,7 +78,9 @@ func Open(r io.ReadSeeker, off int64) (*FS, error) {
 		return nil, fmt.Errorf("extfs: unsupported incompatible feature flags: 0x%08X", unsupported)
 	}
 	if sb.FeatureIncompat&FeatureIncompatRecover != 0 {
-		fs.diag("filesystem has the needs_recovery flag; journal replay is skipped in read-only recovery mode")
+		fs.diags = append(fs.diags, Diagnostic{
+			Text: "filesystem has the needs_recovery flag; journal replay is skipped in read-only recovery mode",
+		})
 	}
 
 	fs.sb = sb

@@ -37,6 +37,15 @@ func (d *Driver) Flags(fs *fstool.FlagSet) {
 	fs.BoolVar(&d.deleted, "deleted", false, "ls: include deleted entries")
 }
 
+// ValidateFlags checks the table policy.
+func (d *Driver) ValidateFlags() error {
+	if d.policy == "" {
+		return nil
+	}
+	_, err := fat.ParseChainPolicy(d.policy)
+	return err
+}
+
 // Probe reports whether a FAT boot sector sits at off.
 //
 // A boot sector that reads cleanly but does not describe a FAT volume is some
@@ -130,9 +139,9 @@ func entryFor(path string, e *fat.DirectoryEntry) fstool.Entry {
 // Lookup resolves a path through the directory tree.
 //
 // It recovers a requested file from a volume whose tree will not enumerate,
-// and keeps the two failures apart: fat.ErrNotFound means the volume does not
-// hold what was asked for, and anything else is a directory on the way that
-// would not read. Asking for a file by path must not turn damage to the medium
+// and keeps the two failures apart: fstool.ErrNotFound means the volume does
+// not hold what was asked for, and anything else is a directory on the way that
+// would not read in full. Asking for a file by path must not turn damage to the medium
 // into a failure of the run.
 func (v *volume) Lookup(path string) (fstool.Entry, error) {
 	e, err := v.resolve(path)
@@ -163,18 +172,22 @@ func (v *volume) resolve(path string) (*fat.DirectoryEntry, error) {
 				break
 			}
 		}
+		if found == nil && err != nil {
+			// The name may be in the part that was lost.
+			return nil, fmt.Errorf("%s: not found, but its directory did not read in full: %w", path, err)
+		}
 		if found == nil {
-			return nil, fmt.Errorf("%w: %s", fat.ErrNotFound, path)
+			return nil, fmt.Errorf("%w: %s", fstool.ErrNotFound, path)
 		}
 		if i == len(parts)-1 {
 			return found, nil
 		}
 		if !found.Subdirectory {
-			return nil, fmt.Errorf("%w: %s is not a directory", fat.ErrNotFound, part)
+			return nil, fmt.Errorf("%w: %s is not a directory", fstool.ErrNotFound, part)
 		}
 		cluster = found.FirstCluster
 	}
-	return nil, fmt.Errorf("%w: %s", fat.ErrNotFound, path)
+	return nil, fmt.Errorf("%w: %s", fstool.ErrNotFound, path)
 }
 
 func (v *volume) Open(e fstool.Entry) (fstool.Reader, error) {
@@ -255,7 +268,13 @@ func (v *volume) Diagnostics() []fstool.Diagnostic {
 	ds := v.f.Diagnostics()
 	out := make([]fstool.Diagnostic, 0, len(ds))
 	for _, d := range ds {
-		out = append(out, fstool.Diagnostic{Kind: string(d.Kind), Damage: true, Text: d.String()})
+		out = append(out, fstool.Diagnostic{
+			Kind: string(d.Kind),
+			// Formatters disagree on the media byte, and nothing is read
+			// differently for it.
+			Damage: d.Kind != fat.DiagMediaByteMismatch,
+			Text:   d.String(),
+		})
 	}
 	return out
 }

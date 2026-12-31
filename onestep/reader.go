@@ -81,7 +81,7 @@ func (a *Archive) OpenFile(f *File) *Reader {
 func (a *Archive) Open(path string) (*Reader, error) {
 	f, ok := a.Find(path)
 	if !ok {
-		return nil, fmt.Errorf("onestep: %s is not in the backup", path)
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
 	return a.OpenFile(f), nil
 }

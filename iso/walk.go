@@ -219,10 +219,26 @@ func (d *dirWalk) read(lba, dirSectors int64) error {
 		}
 		for offset := 0; offset < len(data); {
 			recLen := int(data[offset])
-			if recLen == 0 || offset+recLen > len(data) {
+			if recLen == 0 && (sec > 0 || offset > 0) {
+				break // padding to the end of the sector
+			}
+			if recLen == 0 {
+				d.issue("directory %s: sector %d does not start with a record of the directory itself, so the entries in it are lost", path, lba)
+				break
+			}
+			if offset+recLen > len(data) {
+				d.issue("directory %s: sector %d holds a record that does not fit at byte %d, so the entries after it are lost", path, lba+sec, offset)
 				break
 			}
 			rec := data[offset : offset+recLen]
+			if recLen < minRecord || rec[32] == 0 || minRecord-1+int(rec[32]) > recLen {
+				d.issue("directory %s: sector %d holds a damaged record at byte %d, so its entry is lost", path, lba+sec, offset)
+				offset += recLen
+				continue
+			}
+			if sec == 0 && offset == 0 && (rec[32] != 1 || rec[33] != 0) {
+				d.issue("directory %s: sector %d does not start with a record of the directory itself", path, lba)
+			}
 			offset += recLen
 			if err := d.record(rec); err != nil {
 				return err
@@ -232,15 +248,13 @@ func (d *dirWalk) read(lba, dirSectors int64) error {
 	return d.endChain("ends without a final extent")
 }
 
-// record handles one directory record.
+// minRecord is the shortest directory record: 33 fixed bytes and a one-byte
+// name.
+const minRecord = 34
+
+// record handles one directory record, whose lengths read has checked.
 func (d *dirWalk) record(rec []byte) error {
-	if len(rec) < 34 {
-		return nil
-	}
 	nameLen := int(rec[32])
-	if nameLen == 0 || 33+nameLen > len(rec) {
-		return nil
-	}
 	// Skip dot and dotdot entries.
 	if nameLen == 1 && (rec[33] == 0x00 || rec[33] == 0x01) {
 		return nil

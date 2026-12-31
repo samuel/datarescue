@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,14 @@ func (*Driver) Summary() string { return "ISO 9660" }
 func (d *Driver) Flags(fs *fstool.FlagSet) {
 	fs.IntVar(&d.sectorSize, "sector-size", 0,
 		"bytes per sector: 2048 (cooked) or 2352 (raw); 0 probes both")
+}
+
+// ValidateFlags checks the sector size.
+func (d *Driver) ValidateFlags() error {
+	if d.sectorSize != 0 && !slices.Contains(iso.SectorSizes, d.sectorSize) {
+		return fmt.Errorf("-sector-size %d: must be 2048 or 2352", d.sectorSize)
+	}
+	return nil
 }
 
 // Probe reports whether an ISO 9660 volume starts at off.

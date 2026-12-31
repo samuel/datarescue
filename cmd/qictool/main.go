@@ -2,10 +2,12 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +32,12 @@ func main() {
 	}))
 }
 
+// takesPaths reports whether a command accepts paths inside the backup after
+// the archive.
+func takesPaths(name string) bool {
+	return name == "cat" || name == "extract" || name == "verify"
+}
+
 // withArchive parses the shared flags, opens the archive given as the first
 // argument and hands it to run. Running the command inside a closure means the
 // deferred close happens before the status reaches main.
@@ -43,14 +51,22 @@ func withArchive(name, summary string, setup func(*flag.FlagSet), run func(*qic.
 		if setup != nil {
 			setup(fs)
 		}
+		var paths string
+		if takesPaths(name) {
+			paths = " [path ...]"
+		}
 		fs.Usage = func() {
-			fmt.Fprintf(os.Stderr, "Usage: %s %s [flags] <file.qic>\n", tool, name)
+			fmt.Fprintf(os.Stderr, "Usage: %s %s [flags] <file.qic>%s\n", tool, name, paths)
 			fmt.Fprintln(os.Stderr, summary)
 			fs.PrintDefaults()
 		}
 		_ = fs.Parse(args)
 		if fs.NArg() < 1 {
 			fs.Usage()
+			return subcmd.ExitUsage
+		}
+		if fs.NArg() > 1 && !takesPaths(name) {
+			fmt.Fprintf(os.Stderr, "%s %s: takes one archive and no paths, but was also given %q\n", tool, name, fs.Args()[1:])
 			return subcmd.ExitUsage
 		}
 
@@ -76,23 +92,31 @@ func withArchive(name, summary string, setup func(*flag.FlagSet), run func(*qic.
 		a, err := qic.OpenSource(qic.Source{Path: fs.Arg(0), Map: *mapFile, NoMap: *noMap}, opts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s %s: %s\n", tool, name, err)
+			if errors.Is(err, qic.ErrNoSuchVolume) {
+				return subcmd.ExitUsage
+			}
 			return subcmd.ExitFailure
 		}
 		defer a.Close() //nolint:errcheck // read-only; close errors are unactionable
 
-		reportDiagnostics(name, a)
 		return run(a, fs.Args()[1:])
 	}
 }
 
-func reportDiagnostics(name string, a *qic.Archive) {
-	subcmd.ReportDiagnostics(tool+" "+name, a.Diagnostics(),
-		func(d qic.Diagnostic) qic.DiagnosticKind { return d.Kind })
+// reportDiagnostics drains what the archive noticed to stderr, and reports
+// whether any of it was damage.
+func reportDiagnostics(name string, a *qic.Archive) bool {
+	diags := a.Diagnostics()
+	subcmd.ReportDiagnostics(tool+" "+name, diags, diagKind)
+	return slices.ContainsFunc(diags, qic.Diagnostic.Damage)
 }
+
+func diagKind(d qic.Diagnostic) qic.DiagnosticKind { return d.Kind }
 
 func runInfo(args []string) int {
 	return withArchive("info", "Shows the volume table, the regions and what the archive holds.", nil,
 		func(a *qic.Archive, _ []string) int {
+			reportDiagnostics("info", a)
 			v := a.Volume()
 			fmt.Printf("Label:        %s\n", v.Label)
 			fmt.Printf("Written by:   %s (%s), revision %d.%d\n", v.Variant, v.OSTypeName(), v.Revision[0], v.Revision[1])
@@ -163,6 +187,7 @@ func runLS(args []string) int {
 	}
 	return withArchive("ls", "Lists the files in the backup.", setup,
 		func(a *qic.Archive, _ []string) int {
+			reportDiagnostics("ls", a)
 			for i := range a.Files() {
 				f := &a.Files()[i]
 				if f.Dir && !dirs {
@@ -189,6 +214,7 @@ func runLS(args []string) int {
 func runCat(args []string) int {
 	return withArchive("cat", "Writes one file's contents to stdout.", nil,
 		func(a *qic.Archive, paths []string) int {
+			damaged := reportDiagnostics("cat", a)
 			if len(paths) != 1 {
 				fmt.Fprintf(os.Stderr, "%s cat: expected one path inside the backup\n", tool)
 				return subcmd.ExitUsage
@@ -196,6 +222,10 @@ func runCat(args []string) int {
 			r, err := a.Open(paths[0])
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s cat: %s\n", tool, err)
+				if damaged && errors.Is(err, qic.ErrNotFound) {
+					// The file may be in the part of the list that was lost.
+					return subcmd.ExitDegraded
+				}
 				return subcmd.ExitFailure
 			}
 			n, err := io.Copy(os.Stdout, r)
@@ -209,6 +239,9 @@ func runCat(args []string) int {
 				// latches at the damage. Reporting how much came back tells a
 				// short file from an empty one.
 				fmt.Fprintf(os.Stderr, "%s cat: %s after %s\n", tool, err, humanize.Bytes(n))
+				st.Degraded()
+			}
+			if reportDiagnostics("cat", a) {
 				st.Degraded()
 			}
 			return st.Code()

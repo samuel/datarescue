@@ -210,6 +210,9 @@ type Issue struct {
 	// or about the map as a whole.
 	Block int
 	Err   error
+	// Damage marks a problem with the medium. A driver descriptor record whose
+	// block size disagrees with the map is not one: working disks carry it.
+	Damage bool
 }
 
 func (i Issue) String() string {
@@ -325,7 +328,7 @@ func (m *Map) findBlockSize(r io.ReaderAt, size int64) (int, error) {
 	if m.HasDDR && plausibleBlockSize(int(m.DDR.BlockSize)) {
 		candidates = append(candidates, int(m.DDR.BlockSize))
 	} else if m.HasDDR {
-		m.addIssue(0, fmt.Errorf("the driver descriptor record declares a block size of %d, which no device uses; probing instead",
+		m.addNote(0, fmt.Errorf("the driver descriptor record declares a block size of %d, which no device uses; probing instead",
 			m.DDR.BlockSize))
 	}
 	for _, c := range blockSizeCandidates {
@@ -351,7 +354,7 @@ func (m *Map) findBlockSize(r io.ReaderAt, size int64) (int, error) {
 			continue
 		}
 		if m.HasDDR && bs != int(m.DDR.BlockSize) {
-			m.addIssue(0, fmt.Errorf("the driver descriptor record declares a block size of %d but the map is written at %d",
+			m.addNote(0, fmt.Errorf("the driver descriptor record declares a block size of %d but the map is written at %d",
 				m.DDR.BlockSize, bs))
 		}
 		return bs, nil
@@ -453,6 +456,10 @@ func (m *Map) place(index int, p *Partition, size int64) {
 }
 
 func (m *Map) addIssue(block int, err error) {
+	m.Issues = append(m.Issues, Issue{Block: block, Err: err, Damage: true})
+}
+
+func (m *Map) addNote(block int, err error) {
 	m.Issues = append(m.Issues, Issue{Block: block, Err: err})
 }
 

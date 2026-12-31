@@ -181,19 +181,26 @@ const MaxPerKind = 10
 //
 // It returns how many diagnostics there were, including the ones not printed.
 func ReportDiagnostics[D fmt.Stringer, K cmp.Ordered](prefix string, diags []D, kind func(D) K) int {
+	return CapDiagnostics(diags, kind, func(line string) {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", prefix, line)
+	})
+}
+
+// CapDiagnostics is ReportDiagnostics with each line handed to emit.
+func CapDiagnostics[D fmt.Stringer, K cmp.Ordered](diags []D, kind func(D) K, emit func(line string)) int {
 	over := make(map[K]int)
 	seen := make(map[K]int, len(diags))
 	for _, d := range diags {
 		k := kind(d)
 		seen[k]++
 		if seen[k] <= MaxPerKind {
-			fmt.Fprintf(os.Stderr, "%s: %s\n", prefix, d)
+			emit(fmt.Sprint(d))
 			continue
 		}
 		over[k]++
 	}
 	for _, k := range slices.Sorted(maps.Keys(over)) {
-		fmt.Fprintf(os.Stderr, "%s: and %d more %v\n", prefix, over[k], k)
+		emit(fmt.Sprintf("and %d more %v", over[k], k))
 	}
 	return len(diags)
 }

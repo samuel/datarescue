@@ -71,6 +71,9 @@ type diskFile struct {
 	lastChunk  int
 }
 
+// ErrNotFound reports a path the catalog does not hold.
+var ErrNotFound = errors.New("onestep: not in the backup")
+
 // Archive is an opened backup set.
 type Archive struct {
 	diags   diagnostics
@@ -584,7 +587,7 @@ func (a *Archive) measureDisk(d *diskFile, number int) {
 			"%s: the catalog puts %d bytes of data on disk %d but the image holds %d, so %d bytes are missing from its end",
 			d.source.Path, d.expected, number, d.dataLength, d.expected-d.dataLength)
 	case d.dataLength > d.expected:
-		a.diags.add(DiagSessionMismatch,
+		a.diags.add(DiagDiskSlack,
 			"%s: the catalog puts %d bytes of data on disk %d but the image holds %d, so it has slack after its data",
 			d.source.Path, d.expected, number, d.dataLength)
 	}

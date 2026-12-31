@@ -384,3 +384,69 @@ func TestShortListingIsJustNames(t *testing.T) {
 		t.Errorf("short listing = %q; want just the name", out)
 	}
 }
+
+// Damage counts wherever it was noticed, and a remark counts nowhere.
+func TestDiagnosticsReachTheExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage bool
+		want   int
+	}{{"damage", true, subcmd.ExitDegraded}, {"remark", false, subcmd.ExitOK}} {
+		diag := []Diagnostic{{Text: "noticed something", Damage: tc.damage}}
+		for _, when := range []string{"opening", "reading"} {
+			t.Run(tc.name+" while "+when, func(t *testing.T) {
+				d := fat()
+				if when == "reading" {
+					d.readDiags = diag
+				}
+				open := func(cmd string, args ...string) *Context {
+					c := openFake(t, d, cmd, args...)
+					if when == "opening" {
+						c.Opening = diag
+					}
+					return c
+				}
+				if got := Verify(open("verify"), false); got != tc.want {
+					t.Errorf("verify = %d; want %d", got, tc.want)
+				}
+				if got, _ := extractTo(t, open("extract")); got != tc.want {
+					t.Errorf("extract = %d; want %d", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A path that is not found is a mistake on the command line only when the whole
+// index could be read.
+func TestAbsentPathOnADamagedIndexIsDamage(t *testing.T) {
+	for _, tc := range []struct {
+		damage bool
+		want   int
+	}{{true, subcmd.ExitDegraded}, {false, subcmd.ExitFailure}} {
+		d := fat()
+		d.noLookup = true
+		if tc.damage {
+			d.walkDiags = []Diagnostic{{Path: "DIR", Text: "would not read", Damage: true}}
+		}
+		if got := Cat(openFake(t, d, "cat", "NOPE")); got != tc.want {
+			t.Errorf("damage %v: cat = %d; want %d", tc.damage, got, tc.want)
+		}
+		if got, _ := extractTo(t, openFake(t, d, "extract"), "NOPE"); got != tc.want {
+			t.Errorf("damage %v: extract = %d; want %d", tc.damage, got, tc.want)
+		}
+	}
+}
+
+func TestPathGivenTwiceIsWrittenOnce(t *testing.T) {
+	d := fat()
+	var name string
+	for p, f := range d.files {
+		if !f.dir && f.failAt < 0 && f.symlink == "" && !f.special {
+			name = p
+		}
+	}
+	if got, _ := extractTo(t, openFake(t, d, "extract"), name, "/"+name); got != subcmd.ExitOK {
+		t.Errorf("extract = %d; want %d", got, subcmd.ExitOK)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -31,6 +32,7 @@ func normalize(p string) string { return strings.Trim(p, "/") }
 // judges, so it prints what the map left unrecovered and still exits OK: the
 // count is a fact about the medium, not a verdict on it.
 func Info(c *Context) int {
+	c.printOpening()
 	fmt.Printf("Image:       %s\n", c.Path)
 	fmt.Printf("Filesystem:  %s\n", c.Driver.Summary())
 	fmt.Printf("Located:     %s\n", c.Image.Source)
@@ -63,6 +65,7 @@ func (lf *ListFlags) Register(fs *FlagSet) {
 // how many at the end. It exits non-zero only when it tried to read something
 // and could not, which the walk's own diagnostics report.
 func List(c *Context, lf *ListFlags) int {
+	c.printOpening()
 	var st subcmd.Status
 	sel := selection(c.Args, true)
 
@@ -210,6 +213,7 @@ func printEntry(w *tabwriter.Writer, e Entry, long bool, lost int64, typed bool,
 // them, and unexplained zeros are worse than a short file. So it stops at the
 // damage and reports how much was read.
 func Cat(c *Context) int {
+	c.printOpening()
 	e, err := resolve(c, c.Args[0])
 	if err != nil {
 		c.Errorf("%s", err)
@@ -229,14 +233,18 @@ func Cat(c *Context) int {
 		return subcmd.ExitDegraded
 	}
 	n, err := io.Copy(os.Stdout, r)
+	var st subcmd.Status
 	for _, d := range c.Volume.Diagnostics() {
 		c.Errorf("%s", d)
+		if d.Damage {
+			st.Degraded()
+		}
 	}
 	if err != nil {
 		c.Errorf("recovered %d bytes before failing: %s", n, err)
-		return subcmd.ExitDegraded
+		st.Degraded()
 	}
-	return subcmd.ExitOK
+	return st.Code()
 }
 
 // resolve finds one requested path, through the volume's index where it has one
@@ -252,19 +260,29 @@ func resolve(c *Context, want string) (Entry, error) {
 	var found Entry
 	var hit bool
 	stop := errors.New("found")
-	if _, werr := c.Volume.Walk(func(e Entry) error {
+	diags, werr := c.Volume.Walk(func(e Entry) error {
 		if normalize(e.Path) == want {
 			found, hit = e, true
 			return stop
 		}
 		return nil
-	}); werr != nil && !errors.Is(werr, stop) {
+	})
+	if hit {
+		return found, nil
+	}
+	if werr != nil && !errors.Is(werr, stop) {
 		return Entry{}, werr
 	}
-	if !hit {
-		return Entry{}, fmt.Errorf("%w: %s", ErrNotFound, want)
+	var blind bool
+	for _, d := range diags {
+		c.Errorf("%s", d)
+		blind = blind || d.Damage
 	}
-	return found, nil
+	if blind {
+		// The path may be in the part that was lost, so this is not ErrNotFound.
+		return Entry{}, fmt.Errorf("%s: not found, but part of the volume would not read", want)
+	}
+	return Entry{}, fmt.Errorf("%w: %s", ErrNotFound, want)
 }
 
 // ---- selection -------------------------------------------------------------
@@ -395,6 +413,7 @@ func Extract(c *Context, xf *ExtractFlags) int {
 	run := extractrun.New(c.Tool, c.Command, sink)
 	dn := derivedNames{}
 	run.Verbose = xf.Verbose
+	record(run, "", c.Opening)
 
 	named := selectionPaths(c.Args)
 	if len(named) > 0 {
@@ -433,32 +452,44 @@ func Extract(c *Context, xf *ExtractFlags) int {
 		return nil
 	})
 
-	for _, d := range diags {
-		if d.Damage {
-			run.Damage("%s", d)
-		} else {
-			run.Note(d.Path, "%s", d.Text)
-		}
+	if record(run, "", diags) {
+		run.Incomplete()
 	}
 	if werr != nil {
 		run.Damage("walk stopped: %s", werr)
+		run.Incomplete()
 	}
-	for _, d := range c.Volume.Diagnostics() {
-		if d.Damage {
-			run.Damage("%s", d)
-		} else {
-			run.Note(d.Path, "%s", d.Text)
-		}
-	}
+	record(run, "", c.Volume.Diagnostics())
 	return run.Finish([]string{c.Path})
 }
 
+// record puts what the volume noticed in the run's report, and reports whether
+// any of it was damage. path is the entry being read, for a diagnostic that
+// does not carry one.
+func record(run *extractrun.Run, path string, diags []Diagnostic) (damage bool) {
+	for _, d := range diags {
+		if d.Path == "" {
+			d.Path = path
+		}
+		if !d.Damage {
+			run.Note(d.Path, "%s", d.Text)
+			continue
+		}
+		run.Damage("%s", d)
+		damage = true
+	}
+	return damage
+}
+
 // selectionPaths is the requested paths in the form Run.Want records, so an
-// unmatched one is reported as typed, after normalizing.
+// unmatched one is reported as typed, after normalizing. A path given twice is
+// written once.
 func selectionPaths(args []string) []string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		out[i] = normalize(a)
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if p := normalize(a); !slices.Contains(out, p) {
+			out = append(out, p)
+		}
 	}
 	return out
 }
@@ -486,6 +517,8 @@ func extractNamed(c *Context, run *extractrun.Run, xf *ExtractFlags, dn derivedN
 		case err != nil:
 			// The medium, not the run: asking for the file by path must not turn
 			// exit 1 into exit 3 for damage the whole-volume walk would also hit.
+			// It is accounted for here, so Finish must not report it as absent.
+			run.Wants(p)
 			run.Note(p, "%s", err)
 			run.Record(extractrun.Lost)
 			continue
@@ -542,9 +575,7 @@ func writeEntry(c *Context, run *extractrun.Run, xf *ExtractFlags, dn derivedNam
 	}
 	// Drained right after the read that produced them: Diagnostics clears
 	// the list, so one left pending would be reported against the next file.
-	for _, d := range c.Volume.Diagnostics() {
-		run.Note(n.src, "%s", d.Text)
-	}
+	record(run, n.src, c.Volume.Diagnostics())
 	writeResourceFork(c, run, xf, e, n, outcome)
 }
 
@@ -613,9 +644,7 @@ func writeResourceFork(c *Context, run *extractrun.Run, xf *ExtractFlags, e Entr
 			r.Fill(l)
 			return r, nil
 		})
-	for _, d := range c.Volume.Diagnostics() {
-		run.Note(n.src, "%s", d.Text)
-	}
+	record(run, n.src, c.Volume.Diagnostics())
 	// One file, one outcome: the worse of the two stands.
 	run.Merge(was, outcome)
 }
@@ -630,6 +659,9 @@ func writeResourceFork(c *Context, run *extractrun.Run, xf *ExtractFlags, e Entr
 func Verify(c *Context, verbose bool) int {
 	rep := NewReport(os.Stdout)
 	rep.Preamble(c)
+	for _, d := range c.Opening {
+		rep.diagnostic("", d)
+	}
 
 	if v, ok := c.Volume.(Verifier); ok {
 		v.Verify(rep, verbose)
@@ -657,18 +689,18 @@ func Verify(c *Context, verbose bool) int {
 		// clears the list, so draining earlier would report anything still
 		// pending against the wrong entry.
 		for _, d := range c.Volume.Diagnostics() {
-			rep.Warnf("%s: %s", e.Path, d.Text)
+			rep.diagnostic(e.Path, d)
 		}
 		return nil
 	})
 	for _, d := range diags {
-		rep.Warnf("%s", d)
+		rep.diagnostic("", d)
 	}
 	if err != nil {
 		rep.Errorf("walk stopped: %s", err)
 	}
 	for _, d := range c.Volume.Diagnostics() {
-		rep.Warnf("%s", d)
+		rep.diagnostic("", d)
 	}
 
 	if tv, ok := c.Volume.(TailVerifier); ok {
@@ -684,26 +716,38 @@ func Verify(c *Context, verbose bool) int {
 	return rep.Verdict()
 }
 
-// verifyRead reads one whole file and reports what stopped it. Nothing is
-// kept: the question is whether the bytes can be read, not what they are.
+// verifyRead reads one whole file, its resource fork included, and reports what
+// stopped it. Nothing is kept: the question is whether the bytes can be read,
+// not what they are.
 func verifyRead(c *Context, rep *Report, e Entry, verbose bool) {
 	r, err := c.Volume.Open(e)
+	verifyStream(rep, e.Path, e.Size, r, err, verbose)
+	if fv, ok := c.Volume.(Forked); ok {
+		if size := fv.ResourceSize(e); size > 0 {
+			r, err := fv.OpenResource(e)
+			verifyStream(rep, e.Path+" (resource fork)", size, r, err, verbose)
+		}
+	}
+}
+
+// verifyStream reads one stream to its end. err is what opening it returned.
+func verifyStream(rep *Report, name string, size int64, r io.Reader, err error, verbose bool) {
 	if err != nil {
-		rep.Errorf("%s: %s", e.Path, err)
+		rep.Errorf("%s: %s", name, err)
 		return
 	}
 	n, err := io.Copy(io.Discard, r)
 	if err != nil {
-		rep.Errorf("%s: read stopped after %s: %s", e.Path, humanize.Bytes(n), err)
+		rep.Errorf("%s: read stopped after %s: %s", name, humanize.Bytes(n), err)
 		return
 	}
-	if e.Size >= 0 && n != e.Size {
+	if size >= 0 && n != size {
 		rep.Warnf("%s: %s came back where the volume records %s",
-			e.Path, humanize.Bytes(n), humanize.Bytes(e.Size))
+			name, humanize.Bytes(n), humanize.Bytes(size))
 		return
 	}
 	if verbose {
-		rep.Infof("OK   %s (%s)", e.Path, humanize.Bytes(n))
+		rep.Infof("OK   %s (%s)", name, humanize.Bytes(n))
 	}
 }
 
@@ -714,6 +758,7 @@ func verifyRead(c *Context, rep *Report, e Entry, verbose bool) {
 // asked for something this image cannot provide, which is a usage error
 // however late it is noticed, the same as a flag that does not apply.
 func Orphans(c *Context, verbose bool) int {
+	c.printOpening()
 	o, ok := c.Volume.(Orphaner)
 	if !ok {
 		c.Errorf("%s", subcmd.Usage(fmt.Errorf(

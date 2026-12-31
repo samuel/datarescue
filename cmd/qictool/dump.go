@@ -22,6 +22,7 @@ func runSegments(args []string) int {
 	}
 	return withArchive("segments", "Shows the segment map, which says what a bad region of the medium cost.", setup,
 		func(a *qic.Archive, _ []string) int {
+			reportDiagnostics("segments", a)
 			fmt.Printf("%6s  %10s  %12s  %10s  %-8s %s\n",
 				"seg", "file", "stream", "length", "payload", "state")
 			for _, s := range a.Segments() {
@@ -60,6 +61,7 @@ func runDecompress(args []string) int {
 	}
 	return withArchive("decompress", "Writes the whole decompressed data region to a file.", setup,
 		func(a *qic.Archive, _ []string) int {
+			reportDiagnostics("decompress", a)
 			if out == "" {
 				fmt.Fprintf(os.Stderr, "%s decompress: -o is required\n", tool)
 				return subcmd.ExitUsage
@@ -93,6 +95,9 @@ func runDecompress(args []string) int {
 			}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s decompress: %s\n", tool, err)
+				if errors.Is(err, errStreamStopped) {
+					return subcmd.ExitDegraded
+				}
 				return subcmd.ExitFailure
 			}
 
@@ -125,6 +130,10 @@ type region struct {
 	filled  int64
 	lost    int
 }
+
+// errStreamStopped ends a stream at the damage. The archive is at fault, not
+// the run.
+var errStreamStopped = errors.New("could not be recovered, and a stream has nowhere to keep the map that would record the zeros standing in for it; write to a file with -o <path>")
 
 // chunkSize bounds one read of the region. A segment's span reaches past its
 // own payload wherever the segments after it lost their headers, so the span is
@@ -173,8 +182,7 @@ func (d *region) fill(w io.Writer, pos *int64, end int64, format string, args ..
 		return nil
 	}
 	if d.stream {
-		return fmt.Errorf("%s: %s could not be recovered, and a stream has nowhere to keep the map that would record the zeros standing in for it; write to a file with -o <path>",
-			fmt.Sprintf(format, args...), humanize.Bytes(length))
+		return fmt.Errorf("%s: %s %w", fmt.Sprintf(format, args...), humanize.Bytes(length), errStreamStopped)
 	}
 	d.lost++
 	d.filled += length
@@ -222,6 +230,7 @@ func runCatalog(args []string) int {
 	}
 	return withArchive("catalog", "Dumps the catalog records with their undecoded fields.", setup,
 		func(a *qic.Archive, _ []string) int {
+			reportDiagnostics("catalog", a)
 			for i := range a.Files() {
 				if limit > 0 && i >= limit {
 					break

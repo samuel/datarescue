@@ -119,6 +119,7 @@ func parseDirData(data []byte, blkSize int, hasFiletype, includeDeleted bool) ([
 func parseDirBlock(data []byte, hasFiletype, includeDeleted bool) ([]*DirEntry, bool) {
 	var entries []*DirEntry
 	var off int
+	sound := true
 	for off+dirEntryHeaderSize <= len(data) {
 		inode := binary.LittleEndian.Uint32(data[off : off+4])
 		recLen := int(binary.LittleEndian.Uint16(data[off+4 : off+6]))
@@ -134,6 +135,8 @@ func parseDirBlock(data []byte, hasFiletype, includeDeleted bool) ([]*DirEntry, 
 		// The name must fit inside its own record, or a corrupt name_len splices
 		// bytes out of the entries that follow.
 		if nameLen > recLen-dirEntryHeaderSize {
+			// An unused record's name is leftover bytes and loses nothing.
+			sound = sound && inode == 0
 			off += recLen
 			continue
 		}
@@ -152,7 +155,7 @@ func parseDirBlock(data []byte, hasFiletype, includeDeleted bool) ([]*DirEntry, 
 		off += recLen
 	}
 	// A well-formed chain lands exactly on the end of the block.
-	return entries, off == len(data)
+	return entries, sound && off == len(data)
 }
 
 // Walk calls fn for each entry in the live directory tree, before descending
@@ -217,6 +220,20 @@ func (w *walker) walk(path string, dirIno *Inode) error {
 			})
 			continue
 		}
+		if ino.Mode == 0 {
+			w.issues = append(w.issues, WalkIssue{
+				Path: entryPath,
+				Err:  fmt.Errorf("extfs: inode %d is empty, so the file it described is lost", e.Inode),
+			})
+			continue
+		}
+		if t := ino.fileType(); e.FileType != FileTypeUnknown && t != e.FileType {
+			w.issues = append(w.issues, WalkIssue{
+				Path: entryPath,
+				Err: fmt.Errorf("extfs: the directory says this is a file of type %d and inode %d says %d, so one of them is damaged",
+					e.FileType, e.Inode, t),
+			})
+		}
 		if err := w.fn(entryPath, e, ino); err != nil {
 			return err
 		}
@@ -231,6 +248,27 @@ func (w *walker) walk(path string, dirIno *Inode) error {
 		}
 	}
 	return nil
+}
+
+// fileType is the directory entry type the inode's mode corresponds to.
+func (ino *Inode) fileType() FileType {
+	switch ino.Mode >> 12 {
+	case 0x8:
+		return FileTypeRegular
+	case 0x4:
+		return FileTypeDir
+	case 0x2:
+		return FileTypeCharDev
+	case 0x6:
+		return FileTypeBlockDev
+	case 0x1:
+		return FileTypeFIFO
+	case 0xC:
+		return FileTypeSocket
+	case 0xA:
+		return FileTypeSymlink
+	}
+	return FileTypeUnknown
 }
 
 // Open walks the directory tree and returns a streaming reader for the file at

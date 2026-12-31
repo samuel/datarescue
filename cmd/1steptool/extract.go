@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ func runCat(args []string) int {
 	return withArchive("cat", "Writes the selected file's contents to stdout.",
 		sel.register,
 		func(a *onestep.Archive, _ []string) int {
+			damaged := reportDiagnostics("cat", a)
 			if len(sel.paths) != 1 {
 				fmt.Fprintf(os.Stderr, "%s cat: name exactly one file with -path\n", tool)
 				return subcmd.ExitUsage
@@ -26,6 +28,10 @@ func runCat(args []string) int {
 			r, err := a.Open(sel.paths[0])
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s cat: %s\n", tool, err)
+				if damaged && errors.Is(err, onestep.ErrNotFound) {
+					// The file may be in the part of the catalog that was lost.
+					return subcmd.ExitDegraded
+				}
 				return subcmd.ExitFailure
 			}
 			n, err := io.Copy(os.Stdout, r)
@@ -36,6 +42,9 @@ func runCat(args []string) int {
 			}
 			for _, e := range r.Errors() {
 				fmt.Fprintf(os.Stderr, "%s cat: %s\n", tool, e)
+				st.Degraded()
+			}
+			if reportDiagnostics("cat", a) {
 				st.Degraded()
 			}
 			return st.Code()
@@ -65,6 +74,9 @@ func runExtract(args []string) int {
 			run := extractrun.New(tool, "extract", sink)
 			run.Verbose = verbose
 			run.RequireSelection = true
+			if extractrun.Diagnostics(run, a.Diagnostics(), diagKind) {
+				run.Incomplete()
+			}
 			for _, d := range a.Disks() {
 				if d.Stray {
 					run.Note(d.Path, "belongs to another backup, so nothing was restored from it")
@@ -80,6 +92,7 @@ func runExtract(args []string) int {
 				run.Selected()
 				extract(run, a, f)
 			}
+			extractrun.Diagnostics(run, a.Diagnostics(), diagKind)
 			return run.Finish(sources)
 		})(args)
 }
@@ -133,6 +146,7 @@ func runVerify(args []string) int {
 			sel.register(fs)
 		},
 		func(a *onestep.Archive, _ []string) int {
+			damaged := reportDiagnostics("verify", a)
 			var checked, bad, unreachable int
 			var chunks, unchecked int
 			var bytes int64
@@ -171,6 +185,9 @@ func runVerify(args []string) int {
 			}
 			if checked == 0 && unreachable == 0 {
 				fmt.Fprintf(os.Stderr, "%s verify: nothing matched\n", tool)
+				if damaged {
+					return subcmd.ExitDegraded
+				}
 				return subcmd.ExitFailure
 			}
 
@@ -185,8 +202,14 @@ func runVerify(args []string) int {
 				fmt.Printf("%d file(s) did not verify\n", bad)
 			}
 			var st subcmd.Status
-			if bad+unreachable > 0 {
+			if reportDiagnostics("verify", a) || damaged || bad+unreachable > 0 {
 				st.Degraded()
+			}
+			for _, d := range a.Disks() {
+				if d.Stray {
+					fmt.Printf("%s belongs to another backup and was not checked\n", d.Path)
+					st.Failed()
+				}
 			}
 			return st.Code()
 		})(args)

@@ -42,14 +42,13 @@ type FileEntry struct {
 	StartLBA   int64
 	EndLBA     int64
 	BadSectors []int64
+	// MissingSectors counts the file's sectors past the end of the BIN.
+	MissingSectors int64
 }
 
-// FullyLost reports whether every sector of the file is bad.
-func (e *FileEntry) FullyLost() bool {
-	if len(e.BadSectors) == 0 {
-		return false
-	}
-	return int64(len(e.BadSectors)) >= e.EndLBA-e.StartLBA
+// FullyLost reports whether every sector of the file is bad or missing.
+func (fe *FileEntry) FullyLost() bool {
+	return fe.Affected() && int64(len(fe.BadSectors))+fe.MissingSectors >= fe.EndLBA-fe.StartLBA
 }
 
 // FSResult holds the outcome of filesystem detection and traversal.
@@ -63,7 +62,39 @@ type FSResult struct {
 	// disc whose catalog will not parse reports zero affected files, which reads
 	// as a clean result.
 	Issues []string
+	// Notes is what is worth saying about the filesystem and is not damage.
+	Notes []string
+	// MissingSectors is how much of the filesystem lies past the end of the BIN.
+	MissingSectors int64
 }
+
+func (r *FSResult) addNote(format string, args ...any) {
+	r.Notes = append(r.Notes, fmt.Sprintf(format, args...))
+}
+
+// checkEnd reports a filesystem that ends past the BIN, which a truncated BIN
+// does. end is where the filesystem ends, in sectors.
+func (r *FSResult) checkEnd(end int64, vr *VerifyResult) {
+	if vr == nil || end <= vr.TotalSectors {
+		return
+	}
+	r.MissingSectors = end - vr.TotalSectors
+	r.addIssue("the filesystem ends at sector %d and the BIN holds %d, so the last %d are missing",
+		end, vr.TotalSectors, r.MissingSectors)
+}
+
+// mark records which sectors of [start, end) are bad.
+func (fe *FileEntry) mark(start, end int64, vr *VerifyResult) {
+	for s := start; s < min(end, vr.TotalSectors); s++ {
+		if vr.Sectors[s].MapBad || vr.Sectors[s].BadEDC || vr.Sectors[s].Unreadable {
+			fe.BadSectors = append(fe.BadSectors, s)
+		}
+	}
+	fe.MissingSectors += max(end-max(start, vr.TotalSectors), 0)
+}
+
+// Affected reports whether any of the file was lost.
+func (fe *FileEntry) Affected() bool { return len(fe.BadSectors) > 0 || fe.MissingSectors > 0 }
 
 func (r *FSResult) addIssue(format string, args ...any) {
 	r.Issues = append(r.Issues, fmt.Sprintf(format, args...))
@@ -145,11 +176,7 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 			if vr == nil {
 				continue
 			}
-			for s := x.LBA; s < end; s++ {
-				if s < int64(len(vr.Sectors)) && (vr.Sectors[s].MapBad || vr.Sectors[s].BadEDC) {
-					entry.BadSectors = append(entry.BadSectors, s)
-				}
-			}
+			entry.mark(x.LBA, end, vr)
 		}
 		res.Files = append(res.Files, entry)
 		return nil
@@ -158,8 +185,9 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 	// collected after it rather than at open time. Walk fails only when the
 	// callback asks it to stop, and this one never does.
 	res.Issues = append(res.Issues, r.Issues()...)
+	res.checkEnd(r.TotalSectors(), vr)
 	for i := range res.Files {
-		if len(res.Files[i].BadSectors) > 0 {
+		if res.Files[i].Affected() {
 			res.AffectedFiles++
 		}
 	}
@@ -215,7 +243,11 @@ func parseAPM(ra io.ReaderAt, sectorSize int, vr *VerifyResult) *FSResult {
 		return res
 	}
 	for _, is := range m.Issues {
-		res.addIssue("Apple partition map: %s", is)
+		if is.Damage {
+			res.addIssue("Apple partition map: %s", is)
+		} else {
+			res.addNote("Apple partition map: %s", is)
+		}
 	}
 	// Report every entry, not only the one examined: on a hybrid disc, a
 	// partition this tool did not open is worth knowing about.
@@ -224,7 +256,7 @@ func parseAPM(ra io.ReaderAt, sectorSize int, vr *VerifyResult) *FSResult {
 		if apm.IsHFS(e.TypeName()) || e.Unused() {
 			continue
 		}
-		res.addIssue("Apple partition %d is %s and was not examined", e.Index, apm.TypeDescription(e.TypeName()))
+		res.addNote("Apple partition %d is %s and was not examined", e.Index, apm.TypeDescription(e.TypeName()))
 	}
 
 	// Try every HFS partition in map order and take the first that opens: a
@@ -241,6 +273,9 @@ func parseAPM(ra io.ReaderAt, sectorSize int, vr *VerifyResult) *FSResult {
 			res.addIssue("HFS volume at byte %d would not open: %s", e.Offset(), err)
 			continue
 		}
+		mdb := &vol.MDB
+		end := e.Offset() + int64(mdb.AllocationStartBlock)*512 + int64(mdb.AllocationBlocks)*int64(mdb.AllocationBlockSize)
+		res.checkEnd((end+iso.UserDataSize-1)/iso.UserDataSize, vr)
 		fillHFS(res, vol, vr)
 		return res
 	}
@@ -254,7 +289,18 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 	res.VolumeLabel = vol.MDB.Label()
 	res.DeclaredSectors = int64(vol.MDB.AllocationBlocks) * int64(vol.MDB.AllocationBlockSize) / iso.UserDataSize
 
+	diagnostics := func(prefix string) {
+		for _, d := range vol.Diagnostics() {
+			if d.Damage() {
+				res.addIssue("%s: %s", prefix, d)
+			} else {
+				res.addNote("%s: %s", prefix, d)
+			}
+		}
+	}
+
 	entries, catIssues, err := vol.List()
+	diagnostics("HFS volume")
 	for _, ci := range catIssues {
 		res.addIssue("HFS catalog: %s", ci)
 	}
@@ -298,18 +344,12 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 				first = false
 			}
 		}
-		for _, d := range vol.Diagnostics() {
-			res.addIssue("HFS %s: %s", entry.Path, d)
-		}
+		diagnostics("HFS " + entry.Path)
 
 		if vr != nil {
-			for s := entry.StartLBA; s < entry.EndLBA; s++ {
-				if s < int64(len(vr.Sectors)) && (vr.Sectors[s].MapBad || vr.Sectors[s].BadEDC) {
-					entry.BadSectors = append(entry.BadSectors, s)
-				}
-			}
+			entry.mark(entry.StartLBA, entry.EndLBA, vr)
 		}
-		if len(entry.BadSectors) > 0 {
+		if entry.Affected() {
 			res.AffectedFiles++
 		}
 		res.Files = append(res.Files, entry)
@@ -339,7 +379,8 @@ func DeepVerifyFiles(src *Source, tracks []CueTrack, fsr *FSResult) {
 	for i := range fsr.Files {
 		fe := &fsr.Files[i]
 		fe.BadSectors = fe.BadSectors[:0]
-		for lba := fe.StartLBA; lba < fe.EndLBA; lba++ {
+		// What lies past the end of the BIN is in MissingSectors already.
+		for lba := fe.StartLBA; lba < min(fe.EndLBA, src.Size/int64(sectorSize)); lba++ {
 			if _, err := ra.ReadAt(buf, lba*int64(sectorSize)); err != nil {
 				fe.BadSectors = append(fe.BadSectors, lba)
 				if !errors.Is(err, ddrescue.ErrNotRecovered) {
@@ -356,7 +397,7 @@ func DeepVerifyFiles(src *Source, tracks []CueTrack, fsr *FSResult) {
 				}
 			}
 		}
-		if len(fe.BadSectors) > 0 {
+		if fe.Affected() {
 			fsr.AffectedFiles++
 		}
 	}

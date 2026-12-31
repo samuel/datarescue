@@ -252,6 +252,12 @@ type Verifier interface {
 	Verify(rep *Report, verbose bool)
 }
 
+// FlagValidator is a driver that can tell a flag value is wrong before any
+// image is read.
+type FlagValidator interface {
+	ValidateFlags() error
+}
+
 // APMMatcher is a driver that can narrow which Apple partition map entries are
 // worth probing, by pmParType. A driver without it is offered every entry that
 // could hold a filesystem.

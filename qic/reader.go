@@ -70,7 +70,7 @@ func (a *Archive) OpenFile(f *File) *Reader {
 func (a *Archive) Open(path string) (*Reader, error) {
 	f, ok := a.Find(path)
 	if !ok {
-		return nil, fmt.Errorf("qic: %s: not found in the archive", path)
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
 	if f.Dir {
 		return nil, fmt.Errorf("qic: %s: is a directory", path)

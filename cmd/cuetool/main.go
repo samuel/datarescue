@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -240,25 +242,28 @@ func printReport(binPath, mapFile string, tracks []cuebin.CueTrack, vr *cuebin.V
 		fmt.Printf("Filesystem: %s %q  %d sectors declared\n",
 			fsr.Type, fsr.VolumeLabel, fsr.DeclaredSectors)
 		fmt.Printf("  %d files, %d affected:\n", len(fsr.Files), fsr.AffectedFiles)
-		for _, is := range fsr.Issues {
-			fmt.Printf("  ! %s\n", is)
-		}
+		printFindings(fsr)
 		for i := range fsr.Files {
 			fe := &fsr.Files[i]
-			if len(fe.BadSectors) == 0 {
+			if !fe.Affected() {
 				continue
 			}
 			status := "PARTIAL"
 			if fe.FullyLost() {
 				status = "UNRECOVERABLE"
 			}
-			first := fe.BadSectors[0]
-			last := fe.BadSectors[len(fe.BadSectors)-1]
-			fmt.Printf("    %-13s  %-40s  sectors %d–%d (%d bad)\n",
-				status, fe.Path, first, last, len(fe.BadSectors))
+			var lost []string
+			if n := len(fe.BadSectors); n > 0 {
+				lost = append(lost, fmt.Sprintf("sectors %d–%d (%d bad)", fe.BadSectors[0], fe.BadSectors[n-1], n))
+			}
+			if fe.MissingSectors > 0 {
+				lost = append(lost, fmt.Sprintf("%d past the end of the BIN", fe.MissingSectors))
+			}
+			fmt.Printf("    %-13s  %-40s  %s\n", status, fe.Path, strings.Join(lost, ", "))
 		}
 	} else {
 		fmt.Println("Filesystem: unknown")
+		printFindings(fsr)
 	}
 
 	if len(audio) > 0 {
@@ -288,7 +293,7 @@ func printReport(binPath, mapFile string, tracks []cuebin.CueTrack, vr *cuebin.V
 	}
 
 	fmt.Println()
-	totalBad := vr.LostSectors()
+	totalBad := vr.LostSectors() + fsr.MissingSectors
 	switch {
 	case vr.Unreadable > 0:
 		fmt.Printf("Result: FAILED — %d sector(s) could not be read from the BIN\n", vr.Unreadable)
@@ -299,12 +304,24 @@ func printReport(binPath, mapFile string, tracks []cuebin.CueTrack, vr *cuebin.V
 			totalBad, fsr.AffectedFiles)
 	case totalBad > 0:
 		fmt.Printf("Result: DEGRADED — %d sectors lost\n", totalBad)
+	case vr.SizeUnaligned:
+		fmt.Printf("Result: DEGRADED — the BIN ends part way through a sector\n")
 	case len(fsr.Issues) > 0:
 		fmt.Printf("Result: DEGRADED — filesystem damage: %s\n", fsr.Issues[0])
 	case fsr.Type != cuebin.FSUnknown && len(fsr.Files) == 0 && fsr.DeclaredSectors == 0:
 		fmt.Printf("Result: UNKNOWN FILESYSTEM — detected %s but traversal not implemented\n", fsr.Type)
 	default:
 		fmt.Println("Result: CLEAN")
+	}
+}
+
+// printFindings writes what was noticed about the filesystem, damage marked "!".
+func printFindings(fsr *cuebin.FSResult) {
+	for _, is := range fsr.Issues {
+		fmt.Printf("  ! %s\n", is)
+	}
+	for _, n := range fsr.Notes {
+		fmt.Printf("  - %s\n", n)
 	}
 }
 
@@ -327,6 +344,8 @@ type jsonReport struct {
 }
 
 type jsonStructural struct {
+	// PartialSector says the BIN ends part way through a sector.
+	PartialSector bool  `json:"partial_last_sector"`
 	BadSync       int64 `json:"bad_sync"`
 	BadMSF        int64 `json:"bad_msf"`
 	BadEDC        int64 `json:"bad_edc"`
@@ -342,7 +361,9 @@ type jsonFilesystem struct {
 	DeclaredSectors int64      `json:"declared_sectors"`
 	TotalFiles      int        `json:"total_files"`
 	AffectedFiles   int        `json:"affected_files"`
+	MissingSectors  int64      `json:"missing_sectors,omitempty"`
 	Issues          []string   `json:"issues,omitempty"`
+	Notes           []string   `json:"notes,omitempty"`
 	Files           []jsonFile `json:"files,omitempty"`
 }
 
@@ -351,6 +372,8 @@ type jsonFile struct {
 	StartLBA   int64   `json:"start_lba"`
 	EndLBA     int64   `json:"end_lba"`
 	BadSectors []int64 `json:"bad_sectors,omitempty"`
+	// Missing counts the file's sectors past the end of the BIN.
+	Missing int64 `json:"missing_sectors,omitempty"`
 }
 
 type jsonAudio struct {
@@ -380,6 +403,7 @@ func printJSON(binPath, mapFile string, vr *cuebin.VerifyResult, fsr *cuebin.FSR
 		TotalSectors: vr.TotalSectors,
 		SectorSize:   vr.SectorSize,
 		Structural: jsonStructural{
+			PartialSector: vr.SizeUnaligned,
 			BadSync:       vr.BadSync,
 			BadMSF:        vr.BadMSF,
 			BadEDC:        vr.BadEDC,
@@ -390,14 +414,16 @@ func printJSON(binPath, mapFile string, vr *cuebin.VerifyResult, fsr *cuebin.FSR
 		},
 	}
 
-	if fsr.Type != cuebin.FSUnknown {
+	if fsr.Type != cuebin.FSUnknown || len(fsr.Issues) > 0 || len(fsr.Notes) > 0 {
 		jfs := &jsonFilesystem{
 			Type:            fsr.Type.String(),
 			VolumeLabel:     fsr.VolumeLabel,
 			DeclaredSectors: fsr.DeclaredSectors,
 			TotalFiles:      len(fsr.Files),
 			AffectedFiles:   fsr.AffectedFiles,
+			MissingSectors:  fsr.MissingSectors,
 			Issues:          fsr.Issues,
+			Notes:           fsr.Notes,
 		}
 		for i := range fsr.Files {
 			fe := &fsr.Files[i]
@@ -406,6 +432,7 @@ func printJSON(binPath, mapFile string, vr *cuebin.VerifyResult, fsr *cuebin.FSR
 				StartLBA:   fe.StartLBA,
 				EndLBA:     fe.EndLBA,
 				BadSectors: fe.BadSectors,
+				Missing:    fe.MissingSectors,
 			})
 		}
 		report.Filesystem = jfs
@@ -513,7 +540,17 @@ func runExport(args []string) int {
 	}
 
 	inputs := []string{cuePath, binPath, source.MapPath}
+	found := map[int]bool{}
 	var exported, failed, damaged int
+	for _, tr := range cf.Tracks {
+		found[tr.Number] = true
+	}
+	for _, n := range slices.Sorted(maps.Keys(wanted)) {
+		if !found[n] {
+			log.Printf("track %d is not in the cue sheet", n)
+			failed++
+		}
+	}
 	for i, tr := range cf.Tracks {
 		if len(wanted) > 0 && !wanted[tr.Number] {
 			continue

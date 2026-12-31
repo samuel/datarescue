@@ -10,6 +10,7 @@
 package extractrun
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"maps"
@@ -97,6 +98,8 @@ type Run struct {
 	// a directory that would not read, a walk that stopped, a volume descriptor
 	// that was never recovered.
 	damage int
+	// incomplete says some of the medium's names could not be read.
+	incomplete bool
 	// want is the paths the operator gave and how many entries each matched.
 	want map[string]int
 }
@@ -151,6 +154,27 @@ func (r *Run) Damage(format string, args ...any) {
 	r.damage++
 	r.log.Printf("%s", fmt.Sprintf(format, args...))
 }
+
+// Diagnostics records what a reader noticed under the shared cap per kind, and
+// counts it as damage where any of it is.
+func Diagnostics[D interface {
+	fmt.Stringer
+	Damage() bool
+}, K cmp.Ordered](r *Run, diags []D, kind func(D) K) (damage bool) {
+	subcmd.CapDiagnostics(diags, kind, func(line string) { r.log.Printf("%s", line) })
+	for _, d := range diags {
+		if d.Damage() {
+			r.damage++
+			damage = true
+		}
+	}
+	return damage
+}
+
+// Incomplete says that part of the medium's index would not read. A requested
+// path that matched nothing may then be in that part, so it counts as damage
+// rather than as asking for something the medium does not hold.
+func (r *Run) Incomplete() { r.incomplete = true }
 
 // Record counts an outcome the caller settled without writing anything: a
 // symlink it will not recreate, a file the catalog records no data for, an
@@ -287,6 +311,10 @@ func (r *Run) Finish(sources []string) int {
 	// what was asked for. The paths are sorted, so two runs over one image
 	// report the same thing in the same order.
 	for _, p := range slices.Sorted(maps.Keys(r.want)) {
+		if r.want[p] == 0 && r.incomplete {
+			r.Damage("%s: not found, but part of the medium would not read", p)
+			continue
+		}
 		if r.want[p] == 0 {
 			r.log.Printf("%s: no such path in the image", p)
 			r.unmatched++
@@ -353,7 +381,7 @@ func (r *Run) status() subcmd.Status {
 	if r.counts[Failed] > 0 || r.unmatched > 0 {
 		st.Failed()
 	}
-	if r.RequireSelection && r.selected == 0 {
+	if r.RequireSelection && r.selected == 0 && !r.incomplete {
 		st.Failed()
 	}
 	return st

@@ -264,8 +264,8 @@ func TestDecompressToStdoutRefusesToFill(t *testing.T) {
 	path := backup(t, testqic.Options{Compress: true, BadSegment: 1})
 	var code int
 	testout.CaptureStdout(t, func() { code = runDecompress([]string{"-o", "-", path}) })
-	if code != subcmd.ExitFailure {
-		t.Errorf("decompress of a damaged archive to stdout = %d; want %d", code, subcmd.ExitFailure)
+	if code != subcmd.ExitDegraded {
+		t.Errorf("decompress of a damaged archive to stdout = %d; want %d", code, subcmd.ExitDegraded)
 	}
 }
 
@@ -349,7 +349,10 @@ func TestUsageErrors(t *testing.T) {
 		{"an unknown source", runLS, []string{"-source", "wrong", path}, subcmd.ExitUsage},
 		{"decompress without -o", runDecompress, []string{path}, subcmd.ExitUsage},
 		{"a file that is not an archive", runInfo, []string{notQIC}, subcmd.ExitFailure},
-		{"a volume that is not there", runInfo, []string{"-volume", "9", path}, subcmd.ExitFailure},
+		{"a volume that is not there", runInfo, []string{"-volume", "9", path}, subcmd.ExitUsage},
+		{"a negative volume", runInfo, []string{"-volume", "-3", path}, subcmd.ExitUsage},
+		{"a path given to a command that takes none", runLS, []string{path, "FILE"}, subcmd.ExitUsage},
+		{"verify with a path that matches nothing", runVerify, []string{path, "NOPE"}, subcmd.ExitFailure},
 		{"an archive format with no -o", runExtract, []string{"-format", "zip", path}, subcmd.ExitUsage},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -481,3 +481,13 @@ func TestInfoPrintsTheFormatAndWhereItWasFound(t *testing.T) {
 		}
 	}
 }
+
+func TestForcedFormatReportsWhatWasNeverRecovered(t *testing.T) {
+	lost := errors.New("the header was never recovered")
+	d := fat()
+	d.damagedAt = func(int64) error { return lost }
+	_, _, _, err := Detect(imageWith(t, nil), &CommonFlags{Offset: -1, FS: d.name}, []Driver{d})
+	if !errors.Is(err, lost) {
+		t.Errorf("Detect = %v; want the probe's own reason", err)
+	}
+}

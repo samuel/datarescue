@@ -1,0 +1,86 @@
+package cuebin
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"samuelks.com/datarescue/cdrom"
+	"samuelks.com/datarescue/internal/testapm"
+	"samuelks.com/datarescue/internal/testfixture"
+	"samuelks.com/datarescue/internal/testiso"
+)
+
+// One damaged header is one bad address, wherever in the track it is.
+func TestOneBadHeaderIsOneBadAddress(t *testing.T) {
+	t.Parallel()
+	path, tracks := buildDisc(t, []string{"MODE1/2352", "MODE2/2352"}, 6)
+	sound, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lba := range []int{0, 1, 5, 6, 7, 11} {
+		bin := bytes.Clone(sound)
+		bin[lba*cdrom.RawSectorSize+13] ^= 0x11
+		vr, err := VerifyBIN(openSource(t, writeBin(t, bin), ""), tracks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vr.BadMSF != 1 || !vr.Sectors[lba].BadMSF {
+			t.Errorf("sector %d damaged: BadMSF = %d, on that sector %v; want just it", lba, vr.BadMSF, vr.Sectors[lba].BadMSF)
+		}
+	}
+}
+
+// A BIN cut short on a sector boundary has nothing wrong with the sectors it
+// holds, so only the filesystem can say that files are missing.
+func TestFilesPastTheEndOfTheBINAreMissing(t *testing.T) {
+	t.Parallel()
+	img := testiso.Build()
+	const cut = 2
+	src := openSource(t, writeBin(t, img[:len(img)-cut*testiso.SectorSize]), "")
+	vr, err := VerifyBIN(src, isoTracks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, deep := range []bool{false, true} {
+		fsr := CheckFilesystem(src, isoTracks, vr)
+		if deep {
+			DeepVerifyFiles(src, isoTracks, fsr)
+		}
+		if fsr.MissingSectors != cut || fsr.AffectedFiles == 0 || len(fsr.Issues) == 0 {
+			t.Errorf("deep %v: missing %d, affected %d, issues %v", deep, fsr.MissingSectors, fsr.AffectedFiles, fsr.Issues)
+		}
+	}
+}
+
+// The driver and map partitions every Apple disc carries are not damage.
+func TestSoundAppleDiscHasNoIssues(t *testing.T) {
+	t.Parallel()
+	vol := testfixture.Bytes(t, filepath.Join("..", "hfs", "testdata", "disk.img.gz"))
+	img, _ := testapm.Build(testapm.Options{},
+		testapm.Partition{Name: "driver", Type: "Apple_Driver43", Data: make([]byte, 4096)},
+		testapm.Partition{Name: "disc", Type: "Apple_HFS", Data: vol})
+	if n := len(img) % testiso.SectorSize; n != 0 {
+		img = append(img, make([]byte, testiso.SectorSize-n)...)
+	}
+	src := openSource(t, writeBin(t, img), "")
+	vr, err := VerifyBIN(src, isoTracks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsr := CheckFilesystem(src, isoTracks, vr)
+	if fsr.Type != FSHFS || len(fsr.Files) == 0 {
+		t.Fatalf("found %s with %d files", fsr.Type, len(fsr.Files))
+	}
+	if len(fsr.Issues) != 0 || len(fsr.Notes) == 0 || fsr.MissingSectors != 0 {
+		t.Errorf("issues %v, notes %v, missing %d", fsr.Issues, fsr.Notes, fsr.MissingSectors)
+	}
+
+	fsr = CheckFilesystem(openSource(t, writeBin(t, img[:len(img)/2/2048*2048]), ""), isoTracks,
+		&VerifyResult{TotalSectors: int64(len(img) / 2 / 2048), Sectors: make([]SectorState, len(img)/2/2048)})
+	if fsr.MissingSectors == 0 {
+		t.Error("half of the disc is gone and nothing is missing")
+	}
+}

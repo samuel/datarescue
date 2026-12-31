@@ -15,6 +15,7 @@ const (
 	DiagTableDamaged        DiagnosticKind = "table_damaged"
 	DiagDiskMismatch        DiagnosticKind = "disk_mismatch"
 	DiagDiskMissing         DiagnosticKind = "disk_missing"
+	DiagDiskSlack           DiagnosticKind = "disk_slack"
 	DiagDiskTruncated       DiagnosticKind = "disk_truncated"
 	DiagSessionMismatch     DiagnosticKind = "session_mismatch"
 	DiagOffsetChainBroken   DiagnosticKind = "offset_chain_broken"
@@ -34,6 +35,16 @@ type Diagnostic struct {
 }
 
 func (d Diagnostic) String() string { return d.Message }
+
+// Damage reports whether it is a problem with the backup, as opposed to a
+// remark on what was supplied.
+func (d Diagnostic) Damage() bool {
+	switch d.Kind {
+	case DiagDiskMismatch, DiagDiskSlack, DiagPasswordProtected:
+		return false
+	}
+	return true
+}
 
 // diagnostics collects Diagnostic values from any goroutine reading the
 // archive.

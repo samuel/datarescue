@@ -38,6 +38,20 @@ func (r *Report) Infof(format string, args ...any) {
 	fmt.Fprintf(r.W, "         "+format+"\n", args...) //nolint:errcheck // report output
 }
 
+// diagnostic records what the volume noticed: a finding when it is damage, and
+// a remark when it is not. path is the entry being read, for a diagnostic that
+// does not carry one.
+func (r *Report) diagnostic(path string, d Diagnostic) {
+	if d.Path == "" {
+		d.Path = path
+	}
+	if d.Damage {
+		r.Warnf("%s", d)
+		return
+	}
+	r.Infof("%s", d)
+}
+
 // Printf writes a plain line.
 func (r *Report) Printf(format string, args ...any) {
 	fmt.Fprintf(r.W, format+"\n", args...) //nolint:errcheck // report output

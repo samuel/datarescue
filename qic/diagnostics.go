@@ -28,6 +28,7 @@ const (
 	DiagDataOffsetLost      DiagnosticKind = "data_offset_lost"
 	DiagDataOffsetUnchecked DiagnosticKind = "data_offset_unchecked"
 	DiagDataScan            DiagnosticKind = "data_scan"
+	DiagScanIncomplete      DiagnosticKind = "scan_incomplete"
 	DiagSizeMismatch        DiagnosticKind = "size_mismatch"
 	DiagSpansCartridges     DiagnosticKind = "spans_cartridges"
 )
@@ -41,6 +42,16 @@ type Diagnostic struct {
 }
 
 func (d Diagnostic) String() string { return d.Message }
+
+// Damage reports whether it is a problem with the medium, as opposed to a
+// remark on how the archive was read.
+func (d Diagnostic) Damage() bool {
+	switch d.Kind {
+	case DiagVariantAssumed, DiagDataScan:
+		return false
+	}
+	return true
+}
 
 // diagFunc is how the free functions in this package report a problem, so they
 // need no reference to the Archive collecting them.

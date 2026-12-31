@@ -25,8 +25,10 @@ type fakeDriver struct {
 	files     map[string]*fakeFile
 	// noLookup makes the volume answer ErrNoLookup, the walk-selection path.
 	noLookup bool
-	flag     string
-	flagVal  *bool
+	// walkDiags is what Walk returns, and readDiags what each Open leaves.
+	walkDiags, readDiags []Diagnostic
+	flag                 string
+	flagVal              *bool
 }
 
 type fakeFile struct {
@@ -92,7 +94,7 @@ func (v *fakeVolume) Walk(fn func(Entry) error) ([]Diagnostic, error) {
 			return nil, err
 		}
 	}
-	return nil, nil
+	return v.d.walkDiags, nil
 }
 
 func (v *fakeVolume) entry(p string) Entry {
@@ -122,6 +124,7 @@ func (v *fakeVolume) Open(e Entry) (Reader, error) {
 	if f == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, e.Path)
 	}
+	v.diags = append(v.diags, v.d.readDiags...)
 	return &fakeReader{f: f, v: v}, nil
 }
 

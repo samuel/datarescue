@@ -112,19 +112,24 @@ func withArchive(name, summary string, setup func(*flag.FlagSet), run func(*ones
 		}
 		defer a.Close() //nolint:errcheck // read-only; close errors are unactionable
 
-		reportDiagnostics(name, a)
 		return run(a, fs.Args())
 	}
 }
 
-func reportDiagnostics(name string, a *onestep.Archive) int {
-	return subcmd.ReportDiagnostics(tool+" "+name, a.Diagnostics(),
-		func(d onestep.Diagnostic) onestep.DiagnosticKind { return d.Kind })
+// reportDiagnostics drains what the archive noticed to stderr, and reports
+// whether any of it was damage.
+func reportDiagnostics(name string, a *onestep.Archive) bool {
+	diags := a.Diagnostics()
+	subcmd.ReportDiagnostics(tool+" "+name, diags, diagKind)
+	return slices.ContainsFunc(diags, onestep.Diagnostic.Damage)
 }
+
+func diagKind(d onestep.Diagnostic) onestep.DiagnosticKind { return d.Kind }
 
 func runInfo(args []string) int {
 	return withArchive("info", "Shows the file header, the job record and the disks of the set.", nil,
 		func(a *onestep.Archive, _ []string) int {
+			reportDiagnostics("info", a)
 			j := a.Job()
 			disks := a.Disks()
 			fmt.Printf("Job:          %d\n", j.Number)
@@ -203,6 +208,7 @@ func runLS(args []string) int {
 			sel.register(fs)
 		},
 		func(a *onestep.Archive, _ []string) int {
+			reportDiagnostics("ls", a)
 			var shown int
 			for i := range a.Files() {
 				f := &a.Files()[i]

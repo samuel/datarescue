@@ -274,6 +274,12 @@ them: what the tool found on the medium, and whether the run itself worked.
 | `2` | usage — the command line was wrong |
 | `3` | failed — the run could not do what was asked: an image that would not open, an output or a `.map` that would not write, an output disk that filled up, an archive left truncated, a selection that matched nothing |
 
+Damage counts wherever it was noticed. A volume that opened from a spare copy of
+its header, or a catalog that lost records, makes `verify` and `extract` exit 1
+even if every file still listed is whole. A path that is not found exits 3 only
+if the whole index could be read; otherwise it may be in the part that was lost,
+and the exit code is 1.
+
 So `code == 0` means a faithful copy, `code <= 1` means the artifacts are
 usable, and anything higher means they are not to be trusted. Every tool uses
 the same four, so a script can treat them alike:
@@ -632,17 +638,18 @@ Checks performed:
 
 - **BIN size alignment** — file size must be a whole number of sectors
 - **Sync pattern** — bytes 0–11 of each raw sector must equal `00 FF×10 00`
-- **MSF sequence** — the embedded MSF address must increment by one frame per sector
+- **MSF sequence** — the embedded MSF address must increment by one frame per sector, judged against the position most of the track's sectors agree on
 - **EDC** — CRC-32/CD checksum over bytes 0–2063 compared against bytes 2064–2067 (MODE1 only)
 - **ddrescue overlay** — cross-references each sector against the map; flags any mismatch between EDC failures and map status. Sync and MSF are checked only where the map says the bytes were recovered
-- **Filesystem traversal** — detects ISO 9660 or Apple HFS/APM and maps each file's extent to its sector range; reports affected files
+- **Filesystem traversal** — detects ISO 9660 or Apple HFS/APM and maps each file's extent to its sector range; reports affected files, and what lies past the end of a `.bin` that was cut short
 - **Audio analysis** — for audio tracks: duration, bad-sector coverage, silence runs, repeated-sector detection, and how many sectors would not read at all (which are neither hashed nor counted as silence)
 
 Exit codes are the shared ones above: `0` clean, `1` for anything the disc
 lost — bad sectors, a broken sync pattern, a catalog that will not parse — and
 `3` when the run could not get that far. The report says which of those it was
-in words, printing `Result: CLEAN`, `DEGRADED` or `FAILED`; the code used to
-say `FAILED` with `2`, which a wrapper reads as "you typed the command wrong".
+in words, printing `Result: CLEAN`, `DEGRADED` or `FAILED`. A filesystem line
+marked `!` is damage; one marked `-` is a remark, such as a driver partition that
+was not examined, and does not affect the result.
 
 #### cuetool export
 
@@ -662,7 +669,9 @@ cuetool export [flags] <file.cue>
 not bytes in the `.bin`; a gap that *is* in the file is spelled `INDEX 00`, and
 only that moves a track boundary. A cue sheet with a track mode these tools do not
 know is refused rather than guessed at, since guessing 2352 for a `MODE2/2336`
-sheet drifts 16 bytes per sector and reports nothing.
+sheet drifts 16 bytes per sector and reports nothing. A track named with `-tracks`
+that the sheet does not hold makes the command exit 3, after the others are
+exported.
 
 Each track is written with a `.map` of its own where the source had one, so an
 exported ISO or WAV stays interpretable: see "Carrying the damage forward"
@@ -824,6 +833,7 @@ qictool ls -l    backup.qic                        # size, time, and ! if damage
 qictool verify   backup.qic                        # check everything, write nothing
 qictool extract -o ./out backup.qic                # restore everything
 qictool extract -o ./out -path 'C:\DOS' backup.qic # one directory tree
+qictool extract -o ./out backup.qic 'C:\DOS'       # the same
 qictool cat      backup.qic 'C:\DOS\ATTRIB.EXE' > ATTRIB.EXE
 qictool segments -damaged backup.qic               # what a bad region of the medium cost
 ```
@@ -904,7 +914,8 @@ that will not expand so that everything after it stays at the offset the archive
 gives it. It writes `<out>.map` beside the output saying which bytes those are,
 and it writes it whatever the run came to: zeros nothing records are the one
 outcome worse than a short file. That is also why `-o -` refuses to fill — a
-stream has nowhere to keep the map, the same reason `cat` latches. A run that
+stream has nowhere to keep the map, the same reason `cat` latches — and stops at
+the damage with exit 1. A run that
 filled anything exits 1: the archive was damaged, not the run. `catalog` dumps
 the records with the fields the format's documentation leaves unexplained.
 

@@ -305,7 +305,7 @@ func (a *Archive) scanData() ([]File, error) {
 	}
 	for _, f := range files {
 		if f.cut {
-			a.diags.add(DiagDataScan,
+			a.diags.add(DiagScanIncomplete,
 				"%q runs into a part of the data region that did not read, and without the catalog where it ends is unknown, so only its first %d bytes are used",
 				f.Path, f.Size)
 		}
