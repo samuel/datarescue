@@ -96,6 +96,20 @@ func (w *Writer) WriteZeroSector(lba int64) error {
 	return nil
 }
 
+// WriteSessionGap fills the sectors [start, end) between two sessions with
+// zeros, so everything after them keeps the position the disc's own addresses
+// give it. They are recorded as never tried.
+func (w *Writer) WriteSessionGap(start, end int64) error {
+	zeros := make([]byte, cdrom.RawSectorSize)
+	for lba := start; lba < end; lba++ {
+		if _, err := w.bin.Write(zeros); err != nil {
+			return fmt.Errorf("cuebin: write gap sector %d: %w", lba, err)
+		}
+	}
+	w.mapping.RecordUntried((start-w.binStartLBA)*cdrom.RawSectorSize, (end-start)*cdrom.RawSectorSize)
+	return nil
+}
+
 // WritePregapSector is WriteZeroSector for a sector in a pregap, which it also
 // takes as a sign of where the pregap starts.
 func (w *Writer) WritePregapSector(lba int64) error {
@@ -193,7 +207,12 @@ func (w *Writer) writeCUE() error {
 	// positions are sector offsets within the BIN, not absolute disc LBAs.
 	binStartLBA := w.binStartLBA
 
-	for _, tr := range w.toc.Tracks {
+	tracks := w.toc.Tracks
+	multi := len(tracks) > 0 && tracks[0].Session != tracks[len(tracks)-1].Session
+	for i, tr := range tracks {
+		if multi && (i == 0 || tracks[i-1].Session != tr.Session) {
+			fmt.Fprintf(&sb, "  REM SESSION %02d\n", tr.Session)
+		}
 		trackMode := w.trackModeString(tr)
 		fmt.Fprintf(&sb, "  TRACK %02d %s\n", tr.Number, trackMode)
 
@@ -211,6 +230,15 @@ func (w *Writer) writeCUE() error {
 
 		m, s, frm := binSectorToMSF(tr.StartLBA - binStartLBA)
 		fmt.Fprintf(&sb, "    INDEX 01 %02d:%02d:%02d\n", m, s, frm)
+
+		// Where a session's data stops short of the next one, so the gap is
+		// not taken for part of the track before it.
+		if i+1 < len(tracks) && tracks[i+1].Session != tr.Session {
+			if end := w.toc.SessionEnd(tr.Session); end < tracks[i+1].StartLBA {
+				m, s, frm := binSectorToMSF(end - binStartLBA)
+				fmt.Fprintf(&sb, "    REM LEAD-OUT %02d:%02d:%02d\n", m, s, frm)
+			}
+		}
 	}
 
 	f, err := xio.Create(w.cuePath, true)
@@ -229,7 +257,7 @@ func (w *Writer) trackModeString(tr cdrom.Track) string {
 	if tr.Type == cdrom.TrackTypeAudio {
 		return "AUDIO"
 	}
-	if w.detectedMode[tr.Number] == 2 {
+	if w.detectedMode[tr.Number] == cdrom.Mode2 {
 		return "MODE2/2352"
 	}
 	return "MODE1/2352"

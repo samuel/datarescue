@@ -232,3 +232,45 @@ func TestTocFromFullTOCSortsTracks(t *testing.T) {
 		t.Errorf("TrackAt(3500) = %d, %v; want track 3", tr.Number, ok)
 	}
 }
+
+// Each session has a lead-out of its own, and the disc ends at the last.
+func TestTOCKeepsEverySessionsLeadOut(t *testing.T) {
+	t.Parallel()
+	descs, err := parseFullTOC(fullTOCResponse(
+		// The last session first, since the order is not guaranteed.
+		leadInDesc(2, 0x04, 0xA2, 10, 2, 0),
+		leadInDesc(2, 0x04, 2, 5, 2, 0),
+		leadInDesc(1, 0x04, 0xA2, 2, 32, 0),
+		leadInDesc(1, 0x04, 1, 0, 2, 0),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	toc := tocFromFullTOC(descs)
+	if toc.LeadOutLBA != 45000 {
+		t.Errorf("LeadOutLBA = %d; want the last session's, 45000", toc.LeadOutLBA)
+	}
+	if e1, e2 := toc.SessionEnd(1), toc.SessionEnd(2); e1 != 11250 || e2 != 45000 {
+		t.Errorf("sessions end at %d and %d; want 11250 and 45000", e1, e2)
+	}
+	for lba, want := range map[int64]bool{0: false, 11249: false, 11250: true, 22499: true, 22500: false, 44999: false} {
+		if got := toc.InSessionGap(lba); got != want {
+			t.Errorf("InSessionGap(%d) = %v; want %v", lba, got, want)
+		}
+	}
+}
+
+// A recordable disc has ADR 5 descriptors under the point numbers tracks use.
+func TestTOCIgnoresOtherADRs(t *testing.T) {
+	t.Parallel()
+	skip := leadInDesc(1, 0x04, 1, 40, 0, 0)
+	skip[1] = 0x54
+	descs, err := parseFullTOC(fullTOCResponse(
+		leadInDesc(1, 0x04, 1, 0, 2, 0), skip, leadInDesc(1, 0x04, 0xA2, 2, 32, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toc := tocFromFullTOC(descs); len(toc.Tracks) != 1 || toc.Tracks[0].StartLBA != 0 {
+		t.Errorf("tracks = %+v; want the one track, at 0", toc.Tracks)
+	}
+}

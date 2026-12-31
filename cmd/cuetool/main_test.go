@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"samuelks.com/datarescue/cuebin"
 	"samuelks.com/datarescue/internal/subcmd"
 	"samuelks.com/datarescue/internal/testcd"
+	"samuelks.com/datarescue/internal/testiso"
 	"samuelks.com/datarescue/internal/testout"
 )
 
@@ -175,5 +178,53 @@ func TestDiscModeString(t *testing.T) {
 		if got := discModeString(tc.tracks); got != tc.want {
 			t.Errorf("%s: discModeString = %q; want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// writeCue writes a cue sheet over a BIN made of the given parts.
+func writeCue(t *testing.T, sheet string, parts ...[]byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "disc.bin"), slices.Concat(parts...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cue := filepath.Join(dir, "disc.cue")
+	if err := os.WriteFile(cue, []byte(sheet), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cue
+}
+
+func TestAudioFilesAreRefused(t *testing.T) {
+	cue := writeCue(t, "FILE \"disc.bin\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n", make([]byte, 2352*4))
+	if got := runVerify([]string{cue}); got != subcmd.ExitFailure {
+		t.Errorf("verify = %d; want %d", got, subcmd.ExitFailure)
+	}
+	if got := runExport([]string{cue}); got != subcmd.ExitFailure {
+		t.Errorf("export = %d; want %d", got, subcmd.ExitFailure)
+	}
+}
+
+// A data track's pregap is stored in the BIN and is not part of its ISO.
+func TestExportLeavesOutThePregap(t *testing.T) {
+	const pregap = 20
+	cue := writeCue(t, `FILE "disc.bin" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 MODE1/2352
+    INDEX 00 00:00:10
+    INDEX 01 00:00:30
+`, testcd.Audio(bytes.Repeat([]byte{9}, 10*testcd.RawSectorSize)),
+		testcd.MODE1(make([]byte, pregap*testcd.DataSectorSize), 10),
+		testcd.MODE1(testiso.Build(), 10+pregap))
+	if got := runExport([]string{cue}); got != subcmd.ExitOK {
+		t.Fatalf("export = %d; want %d", got, subcmd.ExitOK)
+	}
+	got, err := os.ReadFile(filepath.Join(filepath.Dir(cue), "track02.iso"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, testiso.Build()) {
+		t.Errorf("the ISO is %d bytes and differs from the track's %d", len(got), testiso.Sectors*testiso.SectorSize)
 	}
 }

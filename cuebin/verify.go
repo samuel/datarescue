@@ -1,67 +1,17 @@
 package cuebin
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
-	"strings"
 
 	"samuelks.com/datarescue/cdrom"
 	"samuelks.com/datarescue/ddrescue"
 )
 
-var syncPattern = [12]byte{0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00}
-
-// edcTable is the CD-ROM CRC-32/CD lookup table (polynomial 0xD8018001).
-var edcTable = func() [256]uint32 {
-	var t [256]uint32
-	for i := range 256 {
-		edc := uint32(i)
-		for range 8 {
-			if edc&1 != 0 {
-				edc = (edc >> 1) ^ 0xD8018001
-			} else {
-				edc >>= 1
-			}
-		}
-		t[i] = edc
-	}
-	return t
-}()
-
-// edcCoverage is the number of leading bytes a MODE1 sector's EDC covers, and
-// where the stored four-byte value that covers them begins.
-const edcCoverage = 2064
-
-// computeEDC returns the CRC-32/CD over the first edcCoverage bytes. A short
-// sector has no EDC to compute, so it returns 0.
-func computeEDC(sector []byte) uint32 {
-	if len(sector) < edcCoverage {
-		return 0
-	}
-	var edc uint32
-	for _, b := range sector[:edcCoverage] {
-		edc = (edc >> 8) ^ edcTable[(edc^uint32(b))&0xFF]
-	}
-	return edc
-}
-
-// mode1EDCMatches reports whether a raw MODE1 sector's stored EDC agrees with
-// the data it covers. Both callers have already established that the sector is
-// a whole raw MODE1 one; a buffer too short to hold an EDC has nothing to
-// compare and is not judged here.
-func mode1EDCMatches(sector []byte) bool {
-	if len(sector) < edcCoverage+4 {
-		return true
-	}
-	return computeEDC(sector) == binary.LittleEndian.Uint32(sector[edcCoverage:edcCoverage+4])
-}
-
 // SectorState records the verification results for a single sector.
 type SectorState struct {
 	BadSync    bool // sync pattern mismatch, on a sector the map calls recovered
 	BadMSF     bool // wrong position for this track, on a sector the map calls recovered
-	BadEDC     bool // MODE1 EDC/CRC mismatch
+	BadEDC     bool // EDC mismatch
 	MapBad     bool // ddrescue map marks this sector bad
 	Unreadable bool // the sector itself could not be read from the BIN
 }
@@ -86,7 +36,12 @@ type VerifyResult struct {
 	// means the map is stale. The two say opposite things and are kept apart.
 	EDCBadMapGood int64
 	EDCGoodMapBad int64
-	Sectors       []SectorState
+	// GapSectors counts the sectors between two sessions, which hold no data
+	// and are not checked.
+	GapSectors int64
+	Sectors    []SectorState
+
+	hasMap bool
 }
 
 // LostSectors returns how many sectors of the BIN do not hold the disc's data:
@@ -116,27 +71,24 @@ func VerifyBIN(src *Source, tracks []CueTrack) (*VerifyResult, error) {
 	blocks := src.Blocks
 	totalSectors := src.Size / int64(sectorSize)
 
-	// Map every sector to its track's mode. A failure here would leave every
-	// mode empty, so no sector would be treated as MODE1 and EDC checking would
-	// silently do nothing while the report still read clean.
-	bounds, err := TrackBounds(&Sheet{Files: []CueFile{{Tracks: tracks}}}, src.Size)
+	// Map every sector to its track. A failure here would leave every sector
+	// without one, so EDC checking would silently do nothing while the report
+	// still read clean.
+	bounds, err := trackBounds(tracks, src.Size)
 	if err != nil {
 		return nil, fmt.Errorf("cuebin: cannot determine track bounds, EDC checking would be skipped: %w", err)
 	}
 	if len(bounds) != len(tracks) {
 		return nil, fmt.Errorf("cuebin: track bounds count %d does not match track count %d", len(bounds), len(tracks))
 	}
-	sectorModes := make([]string, totalSectors)
-	// trackOf maps a sector to its track index so MSF continuity can restart at
-	// each track boundary.
+	// trackOf maps a sector to its track's index, or -1 for one in no track,
+	// which is a sector in the gap between two sessions.
 	trackOf := make([]int, totalSectors)
 	for i := range trackOf {
 		trackOf[i] = -1
 	}
 	for i, b := range bounds {
-		mode := tracks[i].Mode //nolint:gosec // TrackBounds returns one entry per track, checked above
 		for lba := b[0]; lba < b[1] && lba < totalSectors; lba++ {
-			sectorModes[lba] = mode
 			trackOf[lba] = i
 		}
 	}
@@ -146,17 +98,23 @@ func VerifyBIN(src *Source, tracks []CueTrack) (*VerifyResult, error) {
 		SectorSize:    sectorSize,
 		SizeUnaligned: src.Size%int64(sectorSize) != 0,
 		Sectors:       make([]SectorState, totalSectors),
+		hasMap:        len(blocks) > 0,
 	}
 
 	ra := src.Raw()
 	buf := make([]byte, sectorSize)
 	var msf msfSequence
+	var xa xaTrack
 	curTrack := -1
 	mapCursor := &mapScanner{blocks: blocks}
 
 	for i := range totalSectors {
 		state := &result.Sectors[i]
-		mode := sectorModes[i]
+		if trackOf[i] < 0 {
+			result.GapSectors++
+			continue
+		}
+		mode := tracks[trackOf[i]].Mode
 
 		if len(blocks) > 0 {
 			state.MapBad = mapCursor.bad(i*int64(sectorSize), int64(sectorSize))
@@ -173,51 +131,87 @@ func VerifyBIN(src *Source, tracks []CueTrack) (*VerifyResult, error) {
 			continue
 		}
 
-		if sectorSize == cdrom.RawSectorSize && !IsAudio(mode) {
-			// A sector the map never recovered has no sync pattern and no
-			// address, since its bytes were never read off the disc. Counting
-			// it would report the same damage again as a (worse) structural
-			// fault of the BIN. Its EDC is still compared below,
-			// because that is what tells a stale map from a real loss.
+		if IsAudio(mode) {
+			continue
+		}
+		if trackOf[i] != curTrack {
+			msf.judge(result)
+			xa.judge(result)
+			curTrack = trackOf[i]
+		}
 
-			// Sync pattern: bytes 0–11 must equal 00 FF×10 00.
-			if !state.MapBad && !bytes.Equal(buf[:12], syncPattern[:]) {
-				state.BadSync = true
-				result.BadSync++
-			}
+		// A sector the map never recovered has no sync pattern and no address,
+		// since its bytes were never read off the disc. Counting it would
+		// report the same damage again as a (worse) structural fault of the
+		// BIN. Its EDC is still compared below, because that is what tells a
+		// stale map from a real loss.
+		raw := sectorSize == cdrom.RawSectorSize
+		if raw && !state.MapBad && [12]byte(buf[:12]) != syncPattern {
+			state.BadSync = true
+			result.BadSync++
+		}
 
-			// EDC: for MODE1 sectors recompute CRC-32/CD and compare it with
-			// the value the sector stores.
-			if strings.HasPrefix(strings.ToUpper(mode), "MODE1") {
-				if !mode1EDCMatches(buf) {
-					state.BadEDC = true
-					result.BadEDC++
-				}
-				if len(blocks) > 0 {
-					switch {
-					case state.BadEDC && !state.MapBad:
-						result.EDCBadMapGood++
-					case !state.BadEDC && state.MapBad:
-						result.EDCGoodMapBad++
-					}
-				}
-			}
+		kind, edc := checkSector(buf, mode)
+		xa.add(i, kind, edc)
+		switch {
+		case edc == edcBad && kind == kindMode1:
+			result.failEDC(state)
+		case edc == edcGood && state.MapBad:
+			result.EDCGoodMapBad++
+		}
 
-			// MSF sequence: bytes 12–14 hold this sector's absolute position in
-			// BCD. A sector the map calls bad has no address to read.
-			if trackOf[i] != curTrack {
-				msf.judge(result)
-				curTrack = trackOf[i]
-			}
-			if !state.MapBad {
-				absLBA := cdrom.MSFToLBA(bcdToDec(buf[12]), bcdToDec(buf[13]), bcdToDec(buf[14]))
-				msf.add(i, absLBA, !state.BadSync && !state.BadEDC)
-			}
+		// MSF sequence: bytes 12–14 hold this sector's absolute position in
+		// BCD. A sector the map calls bad has no address to read.
+		if raw && !state.MapBad {
+			absLBA := cdrom.MSFToLBA(bcdToDec(buf[12]), bcdToDec(buf[13]), bcdToDec(buf[14]))
+			msf.add(i, absLBA, !state.BadSync && !state.BadEDC)
 		}
 	}
+	xa.judge(result)
 	msf.judge(result)
 
 	return result, nil
+}
+
+// failEDC records a sector whose EDC does not agree with its data.
+func (r *VerifyResult) failEDC(state *SectorState) {
+	state.BadEDC = true
+	r.BadEDC++
+	if r.hasMap && !state.MapBad {
+		r.EDCBadMapGood++
+	}
+}
+
+// xaTrack finds the damaged Mode 2 sectors of one track. A sector whose
+// subheader or EDC does not check out is damaged on a CD-ROM XA disc and an
+// ordinary one on a disc with no subheaders, which only the rest of the track
+// can tell apart.
+type xaTrack struct {
+	doubtful []int64
+	proven   bool // an EDC agreed
+	noEDC    int  // Form 2 sectors that record no EDC
+}
+
+func (x *xaTrack) add(sector int64, kind sectorKind, edc edcResult) {
+	switch {
+	case kind == kindUnknown || kind == kindMode1:
+	case edc == edcGood:
+		x.proven = true
+	case edc == edcBad || kind == kindFormless:
+		x.doubtful = append(x.doubtful, sector)
+	default:
+		x.noEDC++
+	}
+}
+
+// judge marks the damaged sectors and starts over.
+func (x *xaTrack) judge(result *VerifyResult) {
+	if x.proven || x.noEDC > len(x.doubtful) {
+		for _, sec := range x.doubtful {
+			result.failEDC(&result.Sectors[sec])
+		}
+	}
+	*x = xaTrack{}
 }
 
 // msfSequence checks that the sectors of one track carry consecutive addresses.

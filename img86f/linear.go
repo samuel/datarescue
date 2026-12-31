@@ -87,11 +87,8 @@ func (r *linearReader) findSector(cyl, head, secNum int) (*Sector, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := range sectors {
-		s := &sectors[i]
-		if int(s.Cylinder) == cyl && int(s.Head) == head && int(s.SectorNum) == secNum {
-			return s, nil
-		}
+	if s := findSector(sectors, cyl, head, secNum); s != nil {
+		return s, nil
 	}
 	return nil, fmt.Errorf("sector not found: cyl=%d head=%d sec=%d", cyl, head, secNum)
 }

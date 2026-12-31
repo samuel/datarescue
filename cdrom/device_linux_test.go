@@ -116,10 +116,14 @@ func TestDeviceReadFullTOC(t *testing.T) {
 
 	// This is the only check on sgIOHdr: a wrong offset in it shows up as
 	// EINVAL from the ioctl or a nonzero SCSI status, not as a compile error.
-	entries, err := readFullTOC(dev.f.Fd())
+	descs, err := readFullTOC(dev.f.Fd())
 	if err != nil {
 		t.Fatalf("readFullTOC: %v", err)
 	}
+	if leadOuts(descs)[1] != testiso.Sectors {
+		t.Errorf("session 1 lead-out = %d; want %d", leadOuts(descs)[1], testiso.Sectors)
+	}
+	entries := fullTOCEntries(descs)
 	e, ok := entries[1]
 	if !ok {
 		t.Fatalf("Full TOC has no entry for track 1; got %v", entries)

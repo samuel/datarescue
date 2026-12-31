@@ -66,6 +66,17 @@ func (b *MapBuilder) RecordRange(offset, size int64, failed bool) {
 	if failed {
 		status = BlockStatusFailedBlockBadSectors
 	}
+	b.add(offset, size, status)
+}
+
+// RecordUntried notes a byte range that no read was attempted on.
+func (b *MapBuilder) RecordUntried(offset, size int64) {
+	if size > 0 {
+		b.add(offset, size, BlockStatusNonTried)
+	}
+}
+
+func (b *MapBuilder) add(offset, size int64, status BlockStatus) {
 	if b.current.Size == 0 {
 		b.current = Block{Offset: offset, Size: size, Status: status}
 		return

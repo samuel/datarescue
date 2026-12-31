@@ -3,6 +3,7 @@
 package cdrom
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -110,10 +111,9 @@ type sgIOHdr struct {
 	_              [4]byte
 }
 
-// readFullTOC returns each track's INDEX 00 LBA and session number, for the
-// tracks the drive reports them for. It fails on drives that do not support
-// the Full TOC format.
-func readFullTOC(fd uintptr) (map[uint8]fullTOCEntry, error) {
+// readFullTOC returns the drive's Full TOC descriptors. It fails on drives that
+// do not support the format.
+func readFullTOC(fd uintptr) ([]fullTOCDescriptor, error) {
 	// The lengths are constants so they provably fit the header's fields.
 	const bufLen, senseLen = 2048, 32
 	buf := make([]byte, bufLen)
@@ -153,16 +153,15 @@ func readFullTOC(fd uintptr) (map[uint8]fullTOCEntry, error) {
 	if hdr.Status != 0 {
 		return nil, fmt.Errorf("cdrom: Full TOC SCSI status %02x", hdr.Status)
 	}
-	descs, err := parseFullTOC(buf)
-	if err != nil {
-		return nil, err
-	}
-	return fullTOCEntries(descs), nil
+	return parseFullTOC(buf)
 }
 
 type linuxDevice struct {
 	f       *os.File
 	retries int
+	// mode2 is set once a sector has read as Mode 2, so the ones after it are
+	// not first asked for as Mode 1.
+	mode2 bool
 }
 
 func Open(path string) (Device, error) {
@@ -245,7 +244,9 @@ func (d *linuxDevice) TOC() (TOC, error) {
 
 	// Enrich with INDEX 00 positions and true session numbers from the Full TOC;
 	// ignore errors, since not all drives support the command.
-	if full, err := readFullTOC(d.f.Fd()); err == nil {
+	if descs, err := readFullTOC(d.f.Fd()); err == nil {
+		toc.LeadOuts = leadOuts(descs)
+		full := fullTOCEntries(descs)
 		for i := range toc.Tracks {
 			if e, ok := full[toc.Tracks[i].Number]; ok {
 				toc.Tracks[i].Index0LBA = e.index0LBA
@@ -285,10 +286,48 @@ func checkLBA(lba int64) error {
 	return nil
 }
 
+// ReadSector reads a sector as Mode 1, and one the drive will not return that
+// way as Mode 2 Form 1. CDROMREADRAW accepts either mode, and the data is then
+// taken out of the raw sector.
 func (d *linuxDevice) ReadSector(lba int64) ([]byte, error) {
 	if err := checkLBA(lba); err != nil {
 		return nil, err
 	}
+	readMode2 := func() ([]byte, error) {
+		raw, err := d.ReadRawSector(lba, TrackTypeData)
+		if err != nil {
+			return nil, err
+		}
+		data, err := form1Data(raw)
+		if err != nil {
+			return nil, fmt.Errorf("cdrom: lba %d: %w", lba, err)
+		}
+		return data, nil
+	}
+	if d.mode2 {
+		if data, err := readMode2(); err == nil || !errors.Is(err, errNotMode2) {
+			return data, err
+		}
+	}
+	data, err := d.readMode1(lba)
+	if err == nil {
+		return data, nil
+	}
+	if d.mode2 {
+		return nil, err
+	}
+	data, err2 := readMode2()
+	switch {
+	case err2 == nil:
+		d.mode2 = true
+		return data, nil
+	case errors.Is(err2, errNotForm1):
+		return nil, err2
+	}
+	return nil, err
+}
+
+func (d *linuxDevice) readMode1(lba int64) ([]byte, error) {
 	buf := make([]byte, DataSectorSize)
 	var lastErr error
 	for attempt := range d.retries {

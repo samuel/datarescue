@@ -108,3 +108,21 @@ func TestAnalyzeAudioTrackCountsApart(t *testing.T) {
 		t.Errorf("UnreadableSectors = %d; want 1 from the read", ar.UnreadableSectors)
 	}
 }
+
+func TestSilenceIsNotRepeatedSectors(t *testing.T) {
+	t.Parallel()
+	const ss = cdrom.RawSectorSize
+	data := make([]byte, 20*ss)
+	for i := range data[:4*ss] {
+		data[i] = byte(i%251 + 1)
+	}
+	copy(data[3*ss:4*ss], data[:ss])
+	src := openSource(t, writeBin(t, data), "")
+	ar := AnalyzeAudioTrack(src, 1, 0, 20, ss, nil)
+	if len(ar.RepeatedSectors) != 1 || ar.RepeatedSectors[0] != 3 {
+		t.Errorf("RepeatedSectors = %v; want only sector 3", ar.RepeatedSectors)
+	}
+	if len(ar.SilentRuns) != 1 {
+		t.Errorf("SilentRuns = %v; want one", ar.SilentRuns)
+	}
+}

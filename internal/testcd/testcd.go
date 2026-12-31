@@ -61,6 +61,42 @@ func MODE1(payload []byte, startLBA int64) []byte {
 	return out
 }
 
+const (
+	// Form2DataSize is the user data inside a Mode 2 Form 2 sector.
+	Form2DataSize = 2324
+	subheaderSize = 8
+)
+
+// Mode2Form1 frames payload as CD-ROM XA Mode 2 Form 1 sectors, 2048 bytes to a
+// sector, padding the last with zeros.
+func Mode2Form1(payload []byte, startLBA int64) []byte {
+	return mode2(payload, startLBA, DataSectorSize, 0x08)
+}
+
+// Mode2Form2 frames payload as Mode 2 Form 2 sectors, 2324 bytes to a sector.
+func Mode2Form2(payload []byte, startLBA int64) []byte {
+	return mode2(payload, startLBA, Form2DataSize, 0x20)
+}
+
+func mode2(payload []byte, startLBA int64, size int, submode byte) []byte {
+	sectors := (len(payload) + size - 1) / size
+	out := make([]byte, sectors*RawSectorSize)
+	for i := range sectors {
+		sec := out[i*RawSectorSize : (i+1)*RawSectorSize]
+		copy(sec[:12], syncPattern[:])
+		m, s, f := lbaToMSF(startLBA + int64(i))
+		sec[12], sec[13], sec[14] = bcd(m), bcd(s), bcd(f)
+		sec[15] = 0x02
+		// File, channel, submode and coding information, recorded twice.
+		sec[18], sec[22] = submode, submode
+		end := 16 + subheaderSize + size
+		copy(sec[24:end], payload[i*size:])
+		// Unlike Mode 1's, the EDC leaves out the sync pattern and header.
+		binary.LittleEndian.PutUint32(sec[end:end+4], EDC(sec[16:end]))
+	}
+	return out
+}
+
 // Audio frames payload as audio sectors, which carry no structure at all: the
 // bytes are the samples, padded to a whole sector.
 func Audio(payload []byte) []byte {

@@ -16,6 +16,7 @@ import (
 	"samuelks.com/datarescue/cuebin"
 	"samuelks.com/datarescue/ddrescue"
 	"samuelks.com/datarescue/internal/subcmd"
+	"samuelks.com/datarescue/internal/testcd"
 	"samuelks.com/datarescue/internal/testiso"
 )
 
@@ -245,8 +246,7 @@ func TestRipISOZeroFillsBadSectors(t *testing.T) {
 }
 
 // sessionDisc is a two-session disc whose second session starts with an audio
-// track, so selecting that session has to walk back past it to the session
-// start rather than starting at its first data track.
+// track, which an ISO image of that session cannot hold.
 func sessionDisc() *fakeDevice {
 	d := newFakeDevice(cdrom.TOC{
 		FirstTrack: 1,
@@ -273,9 +273,7 @@ func TestRipISOSessionSelection(t *testing.T) {
 	}{
 		// Session 1 ends where session 2 begins, not at the lead-out.
 		{"session 1 stops at the next session", 1, 0, 100},
-		// Selecting a session rips all of it, audio track included: the
-		// operator asked for the session, not for the filesystem in it.
-		{"session 2 starts at the session start", 2, 100, 100},
+		{"session 2 starts at its data track", 2, 150, 50},
 		// Auto picks the last data session and starts at its first *data*
 		// track. Starting at the session's audio track would hand the ISO
 		// writer music to read as a filesystem.
@@ -1247,6 +1245,119 @@ func TestRipSidecarsNeedForce(t *testing.T) {
 		}
 		if _, err := os.Stat(out + side); err == nil {
 			t.Errorf("the earlier rip's %s is beside the new image", side)
+		}
+	}
+}
+
+func dataTrack(number, session uint8, start int64) cdrom.Track {
+	return cdrom.Track{Number: number, Session: session, Type: cdrom.TrackTypeData, StartLBA: start}
+}
+
+// An ISO of a mixed-mode disc is its data track. The audio track's pregap reads
+// only as audio, and is neither data nor damage.
+func TestRipISOStopsAtTheAudio(t *testing.T) {
+	dev := newFakeDevice(cdrom.TOC{FirstTrack: 1, LastTrack: 2, LeadOutLBA: 500, Tracks: []cdrom.Track{
+		dataTrack(1, 1, 0), {Number: 2, Session: 1, Type: cdrom.TrackTypeAudio, StartLBA: 300},
+	}})
+	for lba := range int64(500) {
+		if lba < 150 {
+			dev.put(lba, modeCooked, markSector(lba, testiso.SectorSize))
+		} else {
+			dev.put(lba, modeRawAudio, markSector(lba, cdrom.RawSectorSize))
+		}
+	}
+	out := filepath.Join(t.TempDir(), "disc.iso")
+	st, err := ripISO(t.Context(), dev, dev.toc, out, 0, 1, true, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Code() != subcmd.ExitOK {
+		t.Errorf("exit code %d; want 0, since no data was lost", st.Code())
+	}
+	if fi, err := os.Stat(out); err != nil || fi.Size() != 150*testiso.SectorSize {
+		t.Errorf("image: %v, %v; want 150 sectors", fi, err)
+	}
+	if bad := badRanges(readMap(t, out+".map"), testiso.SectorSize); len(bad) != 0 {
+		t.Errorf("bad ranges = %v; want none", bad)
+	}
+}
+
+// multisessionDisc has two data sessions with nothing readable between them.
+func multisessionDisc() *fakeDevice {
+	dev := newFakeDevice(cdrom.TOC{FirstTrack: 1, LastTrack: 2, LeadOutLBA: 60,
+		Tracks:   []cdrom.Track{dataTrack(1, 1, 0), dataTrack(2, 2, 40)},
+		LeadOuts: map[uint8]int64{1: 10, 2: 60}})
+	raw := testcd.MODE1(bytes.Repeat([]byte{5}, 60*testiso.SectorSize), 0)
+	for lba := range int64(60) {
+		if lba < 10 || lba >= 40 {
+			dev.put(lba, modeCooked, markSector(lba, testiso.SectorSize))
+			dev.put(lba, modeRawData, raw[lba*cdrom.RawSectorSize:(lba+1)*cdrom.RawSectorSize])
+		}
+	}
+	return dev
+}
+
+func TestRipSkipsTheSessionGap(t *testing.T) {
+	dev := multisessionDisc()
+	dir := t.TempDir()
+	st, err := ripISO(t.Context(), dev, dev.toc, filepath.Join(dir, "one.iso"), 1, 1, true, false, false, false)
+	if err != nil || st.Code() != subcmd.ExitOK {
+		t.Errorf("ISO of session 1: code %d, %v; want a clean rip", st.Code(), err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "one.iso")); err != nil || fi.Size() != 10*testiso.SectorSize {
+		t.Errorf("ISO of session 1: %v, %v; want 10 sectors", fi, err)
+	}
+
+	stem := filepath.Join(dir, "disc")
+	st, err = ripCueBin(t.Context(), dev, dev.toc, stem, 1, true, false, false)
+	if err != nil || st.Code() != subcmd.ExitOK {
+		t.Fatalf("BIN: code %d, %v; want a clean rip", st.Code(), err)
+	}
+	for lba := int64(10); lba < 40; lba++ {
+		if n := dev.reads[readKey{lba, modeRawData}]; n != 0 {
+			t.Fatalf("sector %d in the gap was read %d time(s)", lba, n)
+		}
+	}
+	blocks := readMap(t, stem+".bin.map")
+	if len(blocks) != 3 || blocks[1].Status != ddrescue.BlockStatusNonTried ||
+		blocks[1].Offset != 10*cdrom.RawSectorSize || blocks[1].Size != 30*cdrom.RawSectorSize {
+		t.Errorf("map = %+v; want the gap as never tried", blocks)
+	}
+
+	// What was written verifies clean.
+	f, err := os.Open(stem + ".cue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck // read-only
+	sheet, err := cuebin.ParseSheet(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := cuebin.OpenSource(stem+".bin", ddrescue.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close() //nolint:errcheck // read-only
+	vr, err := cuebin.VerifyBIN(src, sheet.Files[0].Tracks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vr.GapSectors != 30 || vr.BadMap+vr.BadSync+vr.BadMSF+vr.BadEDC != 0 {
+		t.Errorf("gap=%d map=%d sync=%d msf=%d edc=%d; want a gap of 30 and nothing bad",
+			vr.GapSectors, vr.BadMap, vr.BadSync, vr.BadMSF, vr.BadEDC)
+	}
+}
+
+func TestIsMode2(t *testing.T) {
+	for name, img := range map[string][]byte{"mode 1": testcd.MODE1(testiso.Build(), 0), "mode 2": testiso.BuildXA()} {
+		dev := newFakeDevice(cdrom.TOC{LeadOutLBA: testiso.Sectors, Tracks: []cdrom.Track{dataTrack(1, 1, 0)}})
+		for lba := range int64(testiso.Sectors) {
+			dev.put(lba, modeRawData, img[lba*cdrom.RawSectorSize:(lba+1)*cdrom.RawSectorSize])
+		}
+		dev.markBad(16, modeRawData)
+		if got, want := isMode2(dev, &dev.toc), name == "mode 2"; got != want {
+			t.Errorf("%s: isMode2 = %v", name, got)
 		}
 	}
 }

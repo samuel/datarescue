@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"testing"
+
+	"samuelks.com/datarescue/internal/testiso"
 )
 
 // errStopFuzz bounds the walk on a fixture that decodes into a huge tree.
@@ -24,6 +26,8 @@ var errStopFuzz = errors.New("stop")
 func FuzzReader(f *testing.F) {
 	f.Add(make([]byte, 40960))
 	f.Add([]byte{})
+	f.Add(testiso.BuildXA())
+	f.Add(withoutHeaders(testiso.BuildXA()))
 	f.Add(flatten(buildPXTFISO(f)))
 	f.Add(flatten(buildRelocatedISO(f)))
 	multi, _ := multiExtentISO(f, flagMultiExtent, "OTHER.DAT;1")

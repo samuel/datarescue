@@ -26,6 +26,23 @@ var ErrIncompleteFile = errors.New("iso: the file's later extents are missing")
 type Extent struct {
 	LBA  int64
 	Size int64 // bytes of the file in this extent
+	// Form2 is set when the extent's sectors are read as Mode 2 Form 2, which
+	// hold Form2DataSize bytes each.
+	Form2 bool
+}
+
+// SectorData returns how many bytes of the file each of the extent's sectors
+// holds.
+func (x Extent) SectorData() int64 {
+	if x.Form2 {
+		return Form2DataSize
+	}
+	return UserDataSize
+}
+
+// Sectors returns how many sectors the extent takes up.
+func (x Extent) Sectors() int64 {
+	return (x.Size + x.SectorData() - 1) / x.SectorData()
 }
 
 // DirEntry describes a file or directory encountered during Walk.
@@ -91,16 +108,15 @@ type VolumeInfo struct {
 }
 
 // Reader reads ISO 9660 user data from a flat image file. It handles cooked
-// (2048 bytes/sector) and raw (2352) images, and applies Joliet and Rock Ridge
-// names when present.
+// (2048 bytes/sector) and raw (2352, or 2336 for Mode 2 without its header)
+// images, and applies Joliet and Rock Ridge names when present.
 //
 // A Reader is safe for concurrent use when its io.ReaderAt is. Everything the
 // walk and the name decoding depend on is settled when the image is opened,
 // and Walk keeps its state per call. A FileReader is for one goroutine.
 type Reader struct {
-	ra         io.ReaderAt
-	sectorSize int // as the image stores a sector
-	dataOffset int // where that sector's user data starts
+	ra   io.ReaderAt
+	geom Geometry
 
 	// FromJoliet is set when the primary volume descriptor is lost and the
 	// Joliet one is used in its place.
@@ -172,22 +188,23 @@ var ErrPVDUnrecovered = errors.New("iso: the primary volume descriptor was never
 // When there is no primary volume descriptor at any sector size, the volume is
 // opened from its Joliet descriptor. FromJoliet reports that.
 func OpenReader(ra io.ReaderAt) (*Reader, error) {
-	return open(ra, SectorSizes)
+	return open(ra, geometries)
 }
 
 // OpenReaderWithSectorSize is OpenReader for an image whose sector size is
 // already known.
 func OpenReaderWithSectorSize(ra io.ReaderAt, sectorSize int) (*Reader, error) {
-	if _, err := DataOffset(sectorSize); err != nil {
+	geoms, err := Geometries(sectorSize)
+	if err != nil {
 		return nil, err
 	}
-	return open(ra, []int{sectorSize})
+	return open(ra, geoms)
 }
 
-func open(ra io.ReaderAt, sectorSizes []int) (*Reader, error) {
+func open(ra io.ReaderAt, geoms []Geometry) (*Reader, error) {
 	var unrecovered error
-	for _, ss := range sectorSizes {
-		r := newReader(ra, ss)
+	for _, g := range geoms {
+		r := &Reader{ra: ra, geom: g}
 		pvd, err := r.ReadSector(16)
 		if err != nil {
 			// A range the rescue never recovered means something different
@@ -209,8 +226,8 @@ func open(ra io.ReaderAt, sectorSizes []int) (*Reader, error) {
 	if unrecovered != nil {
 		result = fmt.Errorf("%w: %w", ErrPVDUnrecovered, unrecovered)
 	}
-	for _, ss := range sectorSizes {
-		r := newReader(ra, ss)
+	for _, g := range geoms {
+		r := &Reader{ra: ra, geom: g}
 		vd := r.findJoliet()
 		if vd == nil {
 			continue
@@ -266,13 +283,6 @@ func (r *Reader) setJoliet(vd []byte) {
 	r.jolietRootSize = int64(binary.LittleEndian.Uint32(root[10:14]))
 	r.jolietRootTime = r.rootRecordTime(root, "Joliet")
 	r.jolietPathTables = parsePathTableLocation(vd)
-}
-
-// newReader assumes a sector size DataOffset accepts; every caller has already
-// checked, or is probing with one of SectorSizes.
-func newReader(ra io.ReaderAt, sectorSize int) *Reader {
-	off, _ := DataOffset(sectorSize)
-	return &Reader{ra: ra, sectorSize: sectorSize, dataOffset: off}
 }
 
 func isPVD(sec []byte) bool {
@@ -557,7 +567,10 @@ func (r *Reader) Volume() VolumeInfo {
 func (r *Reader) TotalSectors() int64 { return r.totalSectors }
 
 // SectorSize returns the detected physical sector size.
-func (r *Reader) SectorSize() int { return r.sectorSize }
+func (r *Reader) SectorSize() int { return r.geom.SectorSize }
+
+// Geometry returns the detected shape of the image's sectors.
+func (r *Reader) Geometry() Geometry { return r.geom }
 
 // HasJoliet reports whether the image has a Joliet SVD.
 func (r *Reader) HasJoliet() bool { return r.jolietRootLBA != 0 }
@@ -644,40 +657,43 @@ func (r *Reader) walkedRR() treeRR {
 // fails the read, since the sector's identity cannot then be checked. A hole in
 // the EDC/ECC after it costs the payload nothing.
 func (r *Reader) ReadSector(lba int64) ([]byte, error) {
-	buf := make([]byte, r.sectorSize)
-	n, err := r.readSectorInto(lba, buf)
+	buf := make([]byte, r.geom.SectorSize)
+	n, err := r.readSectorInto(lba, buf, false)
 	if err != nil {
 		return nil, err
 	}
-	return buf[r.dataOffset : r.dataOffset+n], nil
+	return buf[r.geom.DataOffset : r.geom.DataOffset+n], nil
 }
 
 // readSectorInto fills buf with one physical sector and reports how many
 // **payload** bytes were read before any failure, so a caller can use a partly
 // recovered sector.
 //
-// It counts payload rather than raw bytes because on a raw image the 288 bytes
-// of EDC/ECC after the 2048 are not part of the file. Counting them would
-// splice error-correction data into the file and make every length derived
-// from the count 288 bytes too long.
-func (r *Reader) readSectorInto(lba int64, buf []byte) (int, error) {
-	n, err := r.ra.ReadAt(buf, lba*int64(r.sectorSize))
-	if n = min(max(n-r.dataOffset, 0), UserDataSize); err != nil && n < UserDataSize {
+// It counts payload rather than raw bytes because on a raw image the EDC/ECC
+// after the payload is not part of the file. Counting it would splice
+// error-correction data into the file and make every length derived from the
+// count too long. form2 is the form the sector should have.
+func (r *Reader) readSectorInto(lba int64, buf []byte, form2 bool) (int, error) {
+	payload := int(Extent{Form2: form2}.SectorData())
+	off := r.geom.DataOffset
+	n, err := r.ra.ReadAt(buf, lba*int64(r.geom.SectorSize))
+	if r.geom.XA && n >= off {
+		if err := checkForm(buf[off-subheaderSize:off], form2); err != nil {
+			return 0, fmt.Errorf("iso: read sector %d: %w", lba, err)
+		}
+	}
+	if n = min(max(n-off, 0), payload); err != nil && n < payload {
 		return n, fmt.Errorf("iso: read sector %d: %w", lba, err)
 	}
-	return UserDataSize, nil
+	return payload, nil
 }
 
 // ExtentBytes returns the image byte range holding one extent. On a raw image
-// a sector is 2352 bytes on the medium but holds only 2048 bytes of the file,
-// so a caller cross-referencing a rescue map must use this rather than
-// multiply by 2048. A multi-extent file needs one call per extent.
+// a sector takes up more bytes than it holds of the file, so a caller
+// cross-referencing a rescue map must use this rather than multiply by 2048. A multi-extent file needs one call per extent.
 func (r *Reader) ExtentBytes(x Extent) (off, length int64) {
-	sectors := (x.Size + UserDataSize - 1) / UserDataSize
-	if sectors <= 0 {
-		sectors = 1
-	}
-	return x.LBA * int64(r.sectorSize), sectors * int64(r.sectorSize)
+	ss := int64(r.geom.SectorSize)
+	return x.LBA * ss, max(x.Sectors(), 1) * ss
 }
 
 // OpenFile returns a streaming reader over a file's extents, in order. An
@@ -693,7 +709,7 @@ func (r *Reader) OpenFile(e DirEntry) *FileReader {
 		total += x.Size
 	}
 	fr := &FileReader{r: r, extents: exts, remain: total, total: total,
-		incomplete: e.Incomplete, sec: make([]byte, r.sectorSize)}
+		incomplete: e.Incomplete, sec: make([]byte, r.geom.SectorSize)}
 	if e.Interleaved {
 		fr.err = ErrInterleaved
 	}
@@ -722,6 +738,7 @@ type FileReader struct {
 	r          *Reader
 	extents    []Extent // the extents not yet started
 	lba        int64    // the sector to read next
+	form2      bool     // the form of the current extent's sectors
 	extRemain  int64    // bytes of the current extent still to deliver
 	off        int64    // bytes delivered, which is the file offset a gap is recorded at
 	remain     int64    // bytes of the file still to deliver
@@ -772,7 +789,8 @@ func (fr *FileReader) Read(p []byte) (int, error) {
 			fr.nextExtent()
 		}
 
-		n, err := fr.r.readSectorInto(fr.lba, fr.sec)
+		payload := int(Extent{Form2: fr.form2}.SectorData())
+		n, err := fr.r.readSectorInto(fr.lba, fr.sec, fr.form2)
 		if err != nil {
 			// Past the end of both the image and the volume there is no medium
 			// left to have lost anything: the recorded size is wrong, and
@@ -781,7 +799,9 @@ func (fr *FileReader) Read(p []byte) (int, error) {
 			if absurd {
 				err = fmt.Errorf("the file runs past the end of the volume: %w", err)
 			}
-			if absurd || !fr.fill.Filling() {
+			// A sector of the other form reads well enough; it is the file's
+			// layout that is not known, so there is no hole to measure.
+			if absurd || errors.Is(err, ErrSectorForm) || !fr.fill.Filling() {
 				fr.err = &SectorReadError{LBA: fr.lba, Offset: fr.off, N: n, Err: err}
 				if n == 0 {
 					return 0, fr.err
@@ -795,13 +815,14 @@ func (fr *FileReader) Read(p []byte) (int, error) {
 			// clipped to what the extent has left, so a short last sector loses
 			// only the bytes it would have contributed, and a sector whose
 			// payload survived (the damage was in its EDC/ECC) loses nothing.
-			clear(fr.sec[fr.r.dataOffset+n : fr.r.dataOffset+UserDataSize])
-			if lost := min(fr.extRemain, UserDataSize) - int64(n); lost > 0 {
+			off := fr.r.geom.DataOffset
+			clear(fr.sec[off+n : off+payload])
+			if lost := min(fr.extRemain, int64(payload)) - int64(n); lost > 0 {
 				fr.fill.Add(fr.off+int64(n), lost, err)
 			}
 		}
 		fr.lba++
-		fr.left = fr.deliverable(UserDataSize)
+		fr.left = fr.deliverable(payload)
 	}
 }
 
@@ -811,7 +832,7 @@ func (fr *FileReader) deliverable(n int) []byte {
 	limit := int(min(int64(n), fr.extRemain))
 	fr.extRemain -= int64(limit)
 	fr.remain -= int64(limit)
-	return fr.sec[fr.r.dataOffset : fr.r.dataOffset+limit]
+	return fr.sec[fr.r.geom.DataOffset : fr.r.geom.DataOffset+limit]
 }
 
 // nextExtent moves to the next extent that holds any bytes. The tail of an
@@ -822,7 +843,7 @@ func (fr *FileReader) nextExtent() {
 		x := fr.extents[0]
 		fr.extents = fr.extents[1:]
 		if x.Size > 0 {
-			fr.lba, fr.extRemain = x.LBA, x.Size
+			fr.lba, fr.extRemain, fr.form2 = x.LBA, x.Size, x.Form2
 			return
 		}
 	}

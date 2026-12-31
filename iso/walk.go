@@ -283,6 +283,13 @@ func (d *dirWalk) record(rec []byte) error {
 		LBA:  extentLBA(rec),
 		Size: int64(binary.LittleEndian.Uint32(rec[10:14])),
 	}
+	xa := xaAttributes(rec, nameLen)
+	if !isDir && xa&(xaForm2|xaInterleaved) == xaForm2 && w.r.geom.XA {
+		// The recorded size counts 2048 bytes a sector whatever the sectors
+		// really hold.
+		ext.Size = ext.Sectors() * Form2DataSize
+		ext.Form2 = true
+	}
 
 	// A record continuing a multi-extent file repeats its identifier.
 	if d.chain != nil {
@@ -347,8 +354,12 @@ func (d *dirWalk) record(rec []byte) error {
 			d.issue("%s: recorded in interleaved mode, which is not supported, so it cannot be read", fullPath)
 		}
 		if total := w.r.totalSectors; ext.Size > 0 && total > 0 &&
-			ext.LBA+(ext.Size+UserDataSize-1)/UserDataSize > total {
+			ext.LBA+ext.Sectors() > total {
 			d.issue("%s: %d bytes at sector %d run past the end of the %d-sector volume", fullPath, ext.Size, ext.LBA, total)
+		}
+		if xa&(xaForm2|xaInterleaved) != 0 && !w.r.geom.XA {
+			d.issue("%s: recorded in Mode 2 Form 2 sectors, of which this image holds only the first %d of %d bytes each",
+				fullPath, UserDataSize, Form2DataSize)
 		}
 		e.Extents = []Extent{ext}
 		e.Mode = entryMode(e)

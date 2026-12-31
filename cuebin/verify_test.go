@@ -80,7 +80,7 @@ func buildDisc(t *testing.T, modes []string, sectorsPerTrack int) (string, []Cue
 				for j := 16; j < 2064; j++ {
 					sec[j] = byte(lba)
 				}
-				binary.LittleEndian.PutUint32(sec[2064:2068], computeEDC(sec))
+				binary.LittleEndian.PutUint32(sec[2064:2068], computeEDC(sec[:2064]))
 			}
 			data = append(data, sec...)
 			lba++
@@ -220,23 +220,6 @@ func TestMapScannerMatchesLinearScan(t *testing.T) {
 		if got, want := m.bad(s*ss, ss), naive(s); got != want {
 			t.Errorf("sector %d: scanner=%v naive=%v", s, got, want)
 		}
-	}
-}
-
-func TestComputeEDCShortSector(t *testing.T) {
-	t.Parallel()
-	// A short sector has no EDC to compute; indexing it must not panic.
-	for _, n := range []int{0, 100, 2048, 2063} {
-		if got := computeEDC(make([]byte, n)); got != 0 {
-			t.Errorf("computeEDC(%d bytes) = %d; want 0", n, got)
-		}
-	}
-	full := make([]byte, cdrom.RawSectorSize)
-	for i := range full {
-		full[i] = byte(i)
-	}
-	if computeEDC(full) == 0 {
-		t.Error("computeEDC on a full sector returned 0")
 	}
 }
 

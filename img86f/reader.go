@@ -1,7 +1,6 @@
 package img86f
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,7 +23,9 @@ const (
 	diskFlagZoned        uint16 = 1 << 8  //nolint:unused // zoned (variable RPM) disk
 	diskFlagZoneTypeMask uint16 = 3 << 9  //nolint:unused // bits 10-9: zone type
 	diskFlagRevEndian    uint16 = 1 << 11 // track data bytes are in reversed (big-endian) order
-	diskFlagSpeedup      uint16 = 1 << 12 //nolint:unused // bitcell count is absolute total, not delta
+	// With an RPM adjustment, it is a speedup and not a slowdown. With none, the
+	// track's bitcell count is the whole length and not a difference from it.
+	diskFlagSpeedup uint16 = 1 << 12
 )
 
 // Hole type values for bits 2-1 of disk flags.
@@ -85,13 +86,27 @@ const (
 // tracks have a zero offset.
 const maxTracksPerSide = 256
 
-// baseWordCounts maps hole type (bits 2-1 of disk flags) to base track word count.
-// One word = 2 bytes = 16 bitcells.
-var baseWordCounts = [4]int{12500, 12500, 25000, 50000}
+// trackWords gives the nominal track length in 16-bit words by hole type (bits
+// 2-1 of the disk flags), and within it by RPM adjustment (bits 6-5): none,
+// 1%, 1.5% and 2%.
+var trackWords = [4][4]int{
+	{12500, 12625, 12687, 12750},
+	{12500, 12625, 12687, 12750},
+	{25000, 25250, 25375, 25500},
+	{50000, 50500, 50750, 51000},
+}
 
-// mfmSync is the raw 6-byte sequence for three MFM A1 sync marks with clock violation.
-// A1 (0xA1) with the clock bit at the bit-3→bit-2 transition missing encodes as 0x4489.
-var mfmSync = []byte{0x44, 0x89, 0x44, 0x89, 0x44, 0x89}
+// trackWordsFast is trackWords for a disk whose adjustment is a speedup.
+var trackWordsFast = [4][4]int{
+	{12500, 12376, 12315, 12254},
+	{12500, 12376, 12315, 12254},
+	{25000, 24752, 24630, 24509},
+	{50000, 49504, 49261, 49019},
+}
+
+// mfmSync is three MFM A1 sync marks. An A1 with one clock bit missing encodes
+// as 0x4489, which no data byte does.
+const mfmSync = 0x448944894489
 
 // fileHeader is the 8-byte file header at offset 0.
 type fileHeader struct {
@@ -205,7 +220,7 @@ func (d *Disk) Geometry() (tracks, sides int) {
 // ReadTrack decodes all sectors from the given track and side.
 // Returns nil, nil for absent (unformatted) tracks.
 func (d *Disk) ReadTrack(track, side int) ([]Sector, error) {
-	raw, tflags, err := d.readRawTrack(track, side)
+	raw, bits, tflags, err := d.readRawTrack(track, side)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +234,7 @@ func (d *Disk) ReadTrack(track, side int) ([]Sector, error) {
 	if d.flags&diskFlagRevEndian != 0 {
 		raw = swapPairBytes(raw)
 	}
-	return decodeMFMTrack(raw), nil
+	return decodeMFMTrack(raw, bits), nil
 }
 
 // ReadSector reads a specific sector by CHS address.
@@ -229,104 +244,112 @@ func (d *Disk) ReadSector(cyl, head, sectorNum int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, s := range sectors {
-		if int(s.Cylinder) == cyl && int(s.Head) == head && int(s.SectorNum) == sectorNum {
-			if s.CRCError {
-				return s.Data, fmt.Errorf("cyl=%d head=%d sector=%d: %w", cyl, head, sectorNum, ErrCRC)
-			}
-			return s.Data, nil
+	s := findSector(sectors, cyl, head, sectorNum)
+	if s == nil {
+		return nil, fmt.Errorf("sector not found: cyl=%d head=%d sector=%d", cyl, head, sectorNum)
+	}
+	if s.CRCError {
+		return s.Data, fmt.Errorf("cyl=%d head=%d sector=%d: %w", cyl, head, sectorNum, ErrCRC)
+	}
+	return s.Data, nil
+}
+
+// findSector returns the sector with the given address, or nil. A track can
+// hold one more than once, and a copy whose CRC is good is preferred.
+func findSector(sectors []Sector, cyl, head, sectorNum int) *Sector {
+	var found *Sector
+	for i := range sectors {
+		s := &sectors[i]
+		if int(s.Cylinder) != cyl || int(s.Head) != head || int(s.SectorNum) != sectorNum {
+			continue
+		}
+		if !s.CRCError {
+			return s
+		}
+		if found == nil {
+			found = s
 		}
 	}
-	return nil, fmt.Errorf("sector not found: cyl=%d head=%d sector=%d", cyl, head, sectorNum)
+	return found
 }
 
 // ErrCRC is returned when a sector is found but its CRC does not match.
 var ErrCRC = errors.New("CRC error")
 
-func (d *Disk) readRawTrack(track, side int) (data []byte, tflags uint16, err error) {
+// readRawTrack returns a track's encoded data and its length in bitcells.
+func (d *Disk) readRawTrack(track, side int) (data []byte, bits int, tflags uint16, err error) {
 	idx := track*d.sides + side
 	if idx >= len(d.trackOffsets) {
-		return nil, 0, fmt.Errorf("track %d side %d out of range", track, side)
+		return nil, 0, 0, fmt.Errorf("track %d side %d out of range", track, side)
 	}
 	off := int64(d.trackOffsets[idx])
 	if off == 0 {
-		return nil, 0, nil
+		return nil, 0, 0, nil
 	}
 	// The offset table comes straight from the image; a track that starts inside
 	// the table or past the end of the file cannot be read.
 	if off < d.trackDataStart() || off >= d.fileSize {
-		return nil, 0, fmt.Errorf("track %d/%d: offset %d outside image of %d bytes", track, side, off, d.fileSize)
+		return nil, 0, 0, fmt.Errorf("track %d/%d: offset %d outside image of %d bytes", track, side, off, d.fileSize)
 	}
 	if _, err := d.r.Seek(off, io.SeekStart); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if err := binary.Read(d.r, binary.LittleEndian, &tflags); err != nil {
-		return nil, 0, fmt.Errorf("track %d/%d: reading flags: %w", track, side, err)
+		return nil, 0, 0, fmt.Errorf("track %d/%d: reading flags: %w", track, side, err)
 	}
 	hdrSize := int64(6) // flags(2) + index_hole(4)
-	var minDataLen int64
+	var count int32
 	if d.flags&diskFlagBitcellCount != 0 {
-		var bitcellCount int32
-		if err := binary.Read(d.r, binary.LittleEndian, &bitcellCount); err != nil {
-			return nil, 0, fmt.Errorf("track %d/%d: reading bitcell count: %w", track, side, err)
-		}
-		if bitcellCount < 0 {
-			return nil, 0, fmt.Errorf("track %d/%d: negative bitcell count %d", track, side, bitcellCount)
+		if err := binary.Read(d.r, binary.LittleEndian, &count); err != nil {
+			return nil, 0, 0, fmt.Errorf("track %d/%d: reading bitcell count: %w", track, side, err)
 		}
 		hdrSize += 4
-		// The declared bitcell count is the only length figure that does not come
-		// from the offset table, so use it as a floor on the data to read.
-		minDataLen = (int64(bitcellCount) + 7) / 8
 	}
 	var indexHole uint32
 	if err := binary.Read(d.r, binary.LittleEndian, &indexHole); err != nil {
-		return nil, 0, fmt.Errorf("track %d/%d: reading index hole: %w", track, side, err)
+		return nil, 0, 0, fmt.Errorf("track %d/%d: reading index hole: %w", track, side, err)
 	}
 
 	dataStart := off + hdrSize
-	trackDataLen := int64(d.defaultTrackDataLen())
-	// The file layout gives a more accurate length than the flags do, but both
-	// offsets are image-supplied: only a strictly later next track is usable,
-	// otherwise the subtraction goes negative or spans most of the file.
-	for nextIdx := idx + 1; nextIdx < len(d.trackOffsets); nextIdx++ {
-		nextOff := int64(d.trackOffsets[nextIdx])
-		if nextOff == 0 {
-			continue
-		}
-		if nextOff > dataStart && nextOff <= d.fileSize {
-			trackDataLen = nextOff - dataStart
-		}
-		break
+	bitLen := d.trackBits(count)
+	if bitLen <= 0 {
+		return nil, 0, 0, fmt.Errorf("track %d/%d: bitcell count %d leaves no track", track, side, count)
 	}
-	trackDataLen = max(trackDataLen, minDataLen)
 	// Never allocate or read past the end of the image.
-	trackDataLen = min(trackDataLen, d.fileSize-dataStart)
-	if trackDataLen <= 0 {
-		return nil, 0, fmt.Errorf("track %d/%d: no track data at offset %d", track, side, off)
+	dataLen := min((bitLen+15)/16*2, d.fileSize-dataStart)
+	if dataLen <= 0 {
+		return nil, 0, 0, fmt.Errorf("track %d/%d: no track data at offset %d", track, side, off)
 	}
-
-	buf := make([]byte, trackDataLen)
+	// A damaged count must not run into the tracks after this one.
+	for _, next := range d.trackOffsets[idx+1:] {
+		if next := int64(next); next != 0 {
+			if next > dataStart {
+				dataLen = min(dataLen, next-dataStart)
+			}
+			break
+		}
+	}
+	buf := make([]byte, dataLen)
 	if _, err := io.ReadFull(d.r, buf); err != nil {
-		return nil, 0, fmt.Errorf("track %d/%d: reading data: %w", track, side, err)
+		return nil, 0, 0, fmt.Errorf("track %d/%d: reading data: %w", track, side, err)
 	}
-	return buf, tflags, nil
+	return buf, int(min(bitLen, dataLen*8)), tflags, nil
 }
 
-// defaultTrackDataLen returns the nominal track data length in bytes based on disk flags.
-func (d *Disk) defaultTrackDataLen() int {
-	holeType := int((d.flags & diskFlagHoleMask) >> 1)
-	rpmAdj := int((d.flags & diskFlagRPMMask) >> 5)
-	base := baseWordCounts[holeType]
-	var adj int
-	switch rpmAdj {
-	case 1:
-		adj = base / 100
-	case 2:
-		adj = base * 3 / 200
-	case 3:
-		adj = base / 50
+// trackBits returns a track's length in bitcells, given the count its header
+// carries, which is 0 in an image without one.
+func (d *Disk) trackBits(count int32) int64 {
+	hole := (d.flags & diskFlagHoleMask) >> 1
+	rpm := (d.flags & diskFlagRPMMask) >> 5
+	fast := d.flags&diskFlagSpeedup != 0
+	if d.flags&diskFlagBitcellCount != 0 && fast && rpm == 0 {
+		return int64(uint32(count)) //nolint:gosec // a total is unsigned
 	}
-	return (base + adj) * 2
+	words := trackWords
+	if fast {
+		words = trackWordsFast
+	}
+	return int64(words[hole][rpm])*16 + int64(count)
 }
 
 // swapPairBytes reverses the byte order within each 16-bit word of the stream.
@@ -357,109 +380,128 @@ func crc16(data []byte) uint16 {
 	return crc
 }
 
-// decodeMFMByte extracts one data byte from two consecutive MFM-encoded bytes.
-// Each data bit occupies the lower of its two encoded bitcell positions
-// (bits 6, 4, 2, 0 of each encoded byte).
-func decodeMFMByte(hi, lo byte) byte {
-	return ((hi>>6)&1)<<7 | ((hi>>4)&1)<<6 | ((hi>>2)&1)<<5 | ((hi>>0)&1)<<4 |
-		((lo>>6)&1)<<3 | ((lo>>4)&1)<<2 | ((lo>>2)&1)<<1 | (lo & 1)
-}
-
 // maxSizeCode is the largest sector size code the format defines. The length is
 // 128 << code, so 7 is a 16 KiB sector and anything above it is not a valid
 // length: 128<<56 overflows int to a negative value, and the IDAM's own CRC
 // cannot catch that because it is checked after the shift.
 const maxSizeCode = 7
 
-// decodeMFMSlice decodes n data bytes from the MFM bitstream at offset,
-// reporting false if the stream is too short.
-func decodeMFMSlice(stream []byte, offset, n int) ([]byte, bool) {
-	// Compared by division rather than by multiplying n: n is derived from a
-	// disk-supplied size code, and n*2 can overflow into a value that passes
-	// the bound and then panics in make.
-	if offset < 0 || n < 0 || offset > len(stream) || n > (len(stream)-offset)/2 {
+// bitStream is a track as a ring of bitcells: the last one is followed by the
+// first, since a track is a circle and a sector can lie across the index hole.
+type bitStream struct {
+	data []byte
+	bits int
+}
+
+// bit returns the bitcell at pos, which may be up to one turn past the end.
+func (b *bitStream) bit(pos int) byte {
+	if pos >= b.bits {
+		pos -= b.bits
+	}
+	return b.data[pos>>3] >> (7 - pos&7) & 1
+}
+
+// decode decodes n data bytes starting at bitcell pos. Each data bit is the
+// second of its pair of bitcells. It reports false when the track is not that
+// long.
+func (b *bitStream) decode(pos, n int) ([]byte, bool) {
+	// Compared by division: n is derived from a disk-supplied size code, and
+	// multiplying it could overflow.
+	if n < 0 || n > b.bits/16 {
 		return nil, false
 	}
 	out := make([]byte, n)
 	for i := range n {
-		out[i] = decodeMFMByte(stream[offset+i*2], stream[offset+i*2+1])
+		var v byte
+		for range 8 {
+			v = v<<1 | b.bit(pos+1)
+			pos += 2
+			if pos >= b.bits {
+				pos -= b.bits
+			}
+		}
+		out[i] = v
 	}
 	return out, true
 }
 
-// decodeMFMTrack scans a raw MFM bitstream and returns all decoded sectors.
-func decodeMFMTrack(stream []byte) []Sector {
+// decodeMFMTrack returns all sectors in a track of the given number of
+// bitcells. The sync marks are looked for at every bitcell, since nothing
+// aligns them to the bytes of the image: a track written in several passes has
+// a different alignment after each one.
+func decodeMFMTrack(data []byte, bits int) []Sector {
+	bits = min(bits, len(data)*8)
+	const syncBits = 48
+	if bits < syncBits {
+		return nil
+	}
+	stream := &bitStream{data: data, bits: bits}
+
+	var marks []int
+	var window uint64
+	for pos := range bits + syncBits - 1 {
+		window = window<<1 | uint64(stream.bit(pos))
+		if start := pos - (syncBits - 1); start >= 0 && window&(1<<syncBits-1) == mfmSync {
+			marks = append(marks, start)
+		}
+	}
+
 	var sectors []Sector
 	var lastIDAM *Sector
-	var pos int
-
-	for pos <= len(stream)-len(mfmSync) {
-		idx := bytes.Index(stream[pos:], mfmSync)
-		if idx < 0 {
+	var busy int // end of the last sector whose CRC was good
+	// The first mark is visited again at the end: a data mark there can belong
+	// to a header at the end of the track.
+	for i := range len(marks) + 1 {
+		again := i == len(marks)
+		if again && (lastIDAM == nil || len(marks) == 0) {
 			break
 		}
-		syncPos := pos + idx
-
-		// Decode A1 A1 A1 + mark byte (4 decoded bytes = 8 encoded bytes).
-		hdr, ok := decodeMFMSlice(stream, syncPos, 4)
-		if !ok {
-			pos = syncPos + 2
+		pos := marks[i%len(marks)]
+		if pos < busy && !again {
 			continue
 		}
-		mark := hdr[3]
-
-		switch mark {
+		// A1 A1 A1 and the mark byte.
+		hdr, ok := stream.decode(pos, 4)
+		if !ok {
+			continue
+		}
+		switch mark := hdr[3]; mark {
 		case markIDAM:
-			// IDAM: A1 A1 A1 FE cyl head sec size_code crc_hi crc_lo = 10 decoded bytes.
-			idam, ok := decodeMFMSlice(stream, syncPos, 10)
-			if !ok {
-				pos = syncPos + 2
-				continue
-			}
-			if idam[7] > maxSizeCode {
-				// No usable length, so no sector header: keep scanning rather
-				// than carry over a size the following data mark would be
-				// decoded with.
+			// A1 A1 A1 FE cyl head sec size_code crc_hi crc_lo
+			idam, ok := stream.decode(pos, 10)
+			if !ok || idam[7] > maxSizeCode {
+				// Without a usable length this is no sector header, and the one
+				// before it does not describe the next data mark either.
 				lastIDAM = nil
-				pos = syncPos + 2
 				continue
 			}
-			crcCalc := crc16(idam[:8])
-			crcStored := uint16(idam[8])<<8 | uint16(idam[9])
 			lastIDAM = &Sector{
 				Cylinder:  idam[4],
 				Head:      idam[5],
 				SectorNum: idam[6],
 				SizeCode:  idam[7],
-				CRCError:  crcCalc != crcStored,
+				CRCError:  crc16(idam[:8]) != binary.BigEndian.Uint16(idam[8:]),
 			}
-			pos = syncPos + 20 // 10 decoded × 2 encoded bytes each
 
 		case markDAM, markDelDAM:
 			if lastIDAM == nil {
-				pos = syncPos + 2
 				continue
 			}
-			dataSize := 128 << lastIDAM.SizeCode
-			// A1 A1 A1 mark + data + crc_hi crc_lo = (4 + dataSize + 2) decoded bytes.
-			total := 4 + dataSize + 2
-			dam, ok := decodeMFMSlice(stream, syncPos, total)
+			// A1 A1 A1 mark data crc_hi crc_lo
+			size := 128 << lastIDAM.SizeCode
+			dam, ok := stream.decode(pos, 4+size+2)
 			if !ok {
-				pos = syncPos + 2
 				continue
 			}
-			crcCalc := crc16(dam[:4+dataSize])
-			crcStored := uint16(dam[4+dataSize])<<8 | uint16(dam[4+dataSize+1])
 			s := *lastIDAM
-			s.Data = dam[4 : 4+dataSize]
-			s.CRCError = s.CRCError || crcCalc != crcStored
+			s.Data = dam[4 : 4+size]
+			s.CRCError = s.CRCError || crc16(dam[:4+size]) != binary.BigEndian.Uint16(dam[4+size:])
 			s.Deleted = mark == markDelDAM
 			sectors = append(sectors, s)
 			lastIDAM = nil
-			pos = syncPos + total*2
-
-		default:
-			pos = syncPos + 2
+			if !s.CRCError {
+				busy = pos + len(dam)*16
+			}
 		}
 	}
 	return sectors

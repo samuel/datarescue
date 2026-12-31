@@ -85,14 +85,17 @@ func AnalyzeAudioTrack(src *Source, trackNum int, startLBA, endLBA int64, sector
 			continue
 		}
 
-		// Repeated sector detection via FNV-64a hash.
-		h.Reset()
-		h.Write(buf[:sectorSize])
-		hash := h.Sum64()
-		if prev, seen := hashes[hash]; seen && prev != lba {
-			result.RepeatedSectors = append(result.RepeatedSectors, lba)
-		} else {
-			hashes[hash] = lba
+		// Repeated sector detection via FNV-64a hash. Silent sectors are all
+		// alike and are reported as silence.
+		if !allZero(buf) {
+			h.Reset()
+			h.Write(buf)
+			hash := h.Sum64()
+			if _, seen := hashes[hash]; seen {
+				result.RepeatedSectors = append(result.RepeatedSectors, lba)
+			} else {
+				hashes[hash] = lba
+			}
 		}
 
 		// Silence detection: count consecutive zero-valued 16-bit samples.

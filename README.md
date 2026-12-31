@@ -97,7 +97,7 @@ What is not supported:
 | `fat` | FAT12/FAT16/FAT32 filesystem parser; supports VFAT long filenames |
 | `extfs` | ext2/ext3 filesystem parser; read-only, recovery-focused with superblock fallback and partial-read tolerance |
 | `hfs` | Apple HFS filesystem parser: both forks, Finder type and creator, and the spare master directory block |
-| `img86f` | 86Box `.86f` floppy image format reader; decodes MFM tracks (FM, M2FM and GCR are rejected) |
+| `img86f` | 86Box `.86f` floppy image format reader; decodes MFM tracks at any bit alignment and across the index hole (FM, M2FM and GCR are rejected) |
 | `cuebin` | CUE/BIN disc image parsing, extraction, and structural verification |
 | `iso` | ISO 9660 reader (Joliet and Rock Ridge) and image writer |
 | `cdrom` | CD/DVD device access on Linux and macOS: table of contents, cooked and raw sector reads |
@@ -395,7 +395,8 @@ fstool <info|ls|cat|extract|verify|orphans> [flags] <image-file> [path-in-image 
   -unallocated        orphans, extract -orphans: include inodes marked free
  iso only:
   -names string       names to use: joliet, rockridge or iso (8.3); default is the best the disc has
-  -sector-size int    bytes per sector: 2048 (cooked) or 2352 (raw); 0 probes both
+  -sector-size int    bytes per sector: 2048 (cooked), 2352 (raw) or 2336
+                     (Mode 2 without its header); 0 probes them all
  hfs only:
   -tz string          the zone the disk's clock was set to, for its timestamps
 ```
@@ -512,6 +513,11 @@ and effective dates when the disc records them. An image ripped raw holds 2352-b
 sectors — a sync pattern, an address and an ECC area wrapped around the 2048
 bytes of file data — and one ripped cooked holds only the 2048. The probe reads
 the volume descriptor at both sizes and takes whichever answers, so
+On a CD-ROM XA disc a file recorded in Form 2 sectors, such as a Video CD's
+`.DAT`, comes out at its full 2324 bytes a sector. A cooked image holds only 2048
+of them, which is reported. A file that mixes the two forms cannot be laid out
+and ends with an error.
+
 `-sector-size` is only for an image it cannot choose between. A raw image
 reports more damage than a cooked one of the same disc: a sector's identity
 cannot be checked when its header was never recovered, so a hole there fails the
@@ -625,7 +631,7 @@ disctool rip /dev/disk8 dvd.iso                    # DVD; no extra flag needed
 ```
 disctool rip [flags] <device> <output>
   -format string     output format: auto, iso, cuebin (default "auto")
-  -session uint      session to rip for ISO output (0 = last data session)
+  -session uint      session whose data to rip for ISO output (0 = last with data)
   -no-map            do not write the ddrescue .map beside the output
   -retries int       per-sector attempts before marking a sector bad, on top of
                      the few the device makes of its own (default 3)
@@ -634,6 +640,20 @@ disctool rip [flags] <device> <output>
   -f                 overwrite an existing output image and its sidecars
   -verbose           log each bad sector
 ```
+
+An ISO image is made from one session's data: it starts at the session's first
+data track and ends at the audio track after it, or at the session's lead-out.
+
+A disc recorded in Mode 2 (CD-ROM XA, Video CD) is ripped to BIN/CUE unless
+`-format iso` is given, since it may hold Form 2 sectors, whose 2324 bytes do not
+fit an ISO image. Reading Mode 2 discs on macOS has not been tried on a real
+drive.
+
+The sectors between two sessions hold nothing a drive can return. They are not
+read; a BIN has zeros there, so that everything after them keeps its position,
+and the map marks them as never tried (`?`). The cue sheet gives the sessions as
+`REM SESSION` and `REM LEAD-OUT`, which `cuetool` reads back. This needs a drive
+that reports the full table of contents.
 
 `info` reports what kind of medium is in the drive as well as the tracks, since that decides how the disc
 is read and an operator should learn it before committing to a rip.
@@ -660,6 +680,10 @@ written like any other and additionally recorded in `<output>.cooked.map`, so
 they stay distinguishable from low-level-verified ones after the fact. That
 sidecar is written only for CD media — on a DVD there is no low-level path to
 contrast with, so it would duplicate the main `.map` byte for byte.
+
+On macOS the block path appears to go through the same driver command as the
+low-level read, so `-cooked-fallback` may recover nothing extra there. That is
+from reading the interface and has not been checked on a drive.
 
 `-format cuebin` needs raw 2352-byte sectors, which have no plain-block
 equivalent, so it refuses a DVD outright.
@@ -690,10 +714,10 @@ Checks performed:
 - **BIN size alignment** — file size must be a whole number of sectors
 - **Sync pattern** — bytes 0–11 of each raw sector must equal `00 FF×10 00`
 - **MSF sequence** — the embedded MSF address must increment by one frame per sector, judged against the position most of the track's sectors agree on
-- **EDC** — CRC-32/CD checksum over bytes 0–2063 compared against bytes 2064–2067 (MODE1 only)
+- **EDC** — the CRC-32/CD checksum each Mode 1 and CD-ROM XA (Mode 2 Form 1 and Form 2) sector stores; the sector's own header decides which it is. Form 2 may leave it out, and Mode 2 without subheaders has none
 - **ddrescue overlay** — cross-references each sector against the map; flags any mismatch between EDC failures and map status. Sync and MSF are checked only where the map says the bytes were recovered
-- **Filesystem traversal** — detects ISO 9660 or Apple HFS/APM and maps each file's extent to its sector range; reports affected files, and what lies past the end of a `.bin` that was cut short
-- **Audio analysis** — for audio tracks: duration, bad-sector coverage, silence runs, repeated-sector detection, and how many sectors would not read at all (which are neither hashed nor counted as silence)
+- **Filesystem traversal** — detects ISO 9660 or Apple HFS/APM and maps each file to the sectors it occupies, however fragmented; reports affected files, and what lies past the end of a `.bin` that was cut short
+- **Audio analysis** — for audio tracks: duration, bad-sector coverage, silence runs, repeated-sector detection, and how many sectors would not read at all (which are neither hashed nor counted as silence). Silent sectors do not count as repeated ones
 
 Exit codes are the shared ones above: `0` clean, `1` for anything the disc
 lost — bad sectors, a broken sync pattern, a catalog that will not parse — and
@@ -723,6 +747,14 @@ know is refused rather than guessed at, since guessing 2352 for a `MODE2/2336`
 sheet drifts 16 bytes per sector and reports nothing. A track named with `-tracks`
 that the sheet does not hold makes the command exit 3, after the others are
 exported.
+
+A data track's `INDEX 00` pregap is left out of its ISO. A `FILE` that is not
+`BINARY` (`WAVE`, `MP3`, `AIFF`) is refused.
+
+A Mode 2 track is exported by what its sectors are. All Form 1 gives an ordinary
+ISO with 2048 bytes a sector, and all Form 2 gives 2324. A track that mixes them,
+or has no subheaders, keeps all 2336 bytes after each header so nothing is
+dropped; `fstool` opens that too.
 
 Each track is written with a `.map` of its own where the source had one, so an
 exported ISO or WAV stays interpretable: see "Carrying the damage forward"

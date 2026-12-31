@@ -127,3 +127,26 @@ func TestDeepVerifyFiles(t *testing.T) {
 		t.Errorf("issues = %v; an unrecovered sector was reported as an unexplained failure", fsr.Issues)
 	}
 }
+
+// A fragmented file is not affected by damage to what lies between its parts.
+func TestFileOwnsOnlyItsSectors(t *testing.T) {
+	t.Parallel()
+	vr := &VerifyResult{TotalSectors: 40, Sectors: make([]SectorState, 40)}
+	vr.Sectors[15].MapBad = true
+	fe := FileEntry{}
+	fe.setSectors([]SectorRange{{30, 32}, {10, 12}, {11, 13}})
+	fe.mark(vr)
+	if fe.Affected() {
+		t.Errorf("bad sectors = %v; sector 15 is another file's", fe.BadSectors)
+	}
+	if fe.StartLBA != 10 || fe.EndLBA != 32 || len(fe.Sectors) != 2 {
+		t.Errorf("%+v; want sectors 10-13 and 30-32", fe)
+	}
+	for _, s := range []int64{10, 11, 12, 30, 31} {
+		vr.Sectors[s].MapBad = true
+	}
+	fe.mark(vr)
+	if !fe.FullyLost() || len(fe.BadSectors) != 5 {
+		t.Errorf("bad sectors = %v; want all five, once each", fe.BadSectors)
+	}
+}

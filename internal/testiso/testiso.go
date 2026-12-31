@@ -14,6 +14,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"samuelks.com/datarescue/internal/testcd"
 )
 
 const (
@@ -137,6 +139,46 @@ func BuildRaw() []byte {
 		copy(sec[16:16+SectorSize], cooked[lba*SectorSize:(lba+1)*SectorSize])
 	}
 	return raw
+}
+
+// The Mode 2 disc BuildXA builds: the same files, and one more in Form 2.
+const (
+	// VideoName is the file recorded in Form 2 sectors, as a Video CD's are.
+	VideoName = "VIDEO.DAT"
+	// VideoLBA and VideoSectors are where it is and how long.
+	VideoLBA     = Sectors
+	VideoSectors = 3
+	// XASectors is the image's size.
+	XASectors = Sectors + VideoSectors
+)
+
+// VideoData is VideoName's contents, with no zero byte in it.
+func VideoData() []byte {
+	b := make([]byte, VideoSectors*testcd.Form2DataSize)
+	for i := range b {
+		b[i] = byte(1 + i%241)
+	}
+	return b
+}
+
+// BuildXA returns a raw CD-ROM XA image: Build's files in Mode 2 Form 1 sectors,
+// then VideoName in Form 2 ones.
+func BuildXA() []byte {
+	cooked := Build()
+	putU32both(cooked[pvdLBA*SectorSize+80:], XASectors)
+	root := cooked[rootLBA*SectorSize:]
+	var end int
+	for root[end] != 0 {
+		end += int(root[end])
+	}
+	// The directory gives the size as if each sector held 2048 bytes.
+	next := putRecord(root, end, VideoLBA, VideoSectors*SectorSize, false, []byte(VideoName+";1"))
+	const xaForm2File = 0x1555
+	xa := root[next : next+14]
+	xa[4], xa[5] = xaForm2File>>8, xaForm2File&0xFF
+	copy(xa[6:], "XA")
+	root[end] += 14
+	return append(testcd.Mode2Form1(cooked, 0), testcd.Mode2Form2(VideoData(), VideoLBA)...)
 }
 
 func bcd(n int) byte {

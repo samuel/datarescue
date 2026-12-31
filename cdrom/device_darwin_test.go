@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"math"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -107,5 +108,22 @@ func TestTOCFromBlockGeometry(t *testing.T) {
 			t.Errorf("%s: tocFromBlockGeometry(%d, %d) succeeded; want an error",
 				tc.name, tc.blockSize, tc.blockCount)
 		}
+	}
+}
+
+func TestOrderShapes(t *testing.T) {
+	t.Parallel()
+	types := func(shapes []readShape) []uint8 {
+		var out []uint8
+		for _, s := range shapes {
+			out = append(out, s.sectorType)
+		}
+		return out
+	}
+	if got, want := types(orderShapes(rawShapes, sectorTypeMode2Form1)), []uint8{sectorTypeMode2Form1, sectorTypeMode1, sectorTypeMode2Form2}; !slices.Equal(got, want) {
+		t.Errorf("order = %v; want %v", got, want)
+	}
+	if got, want := types(orderShapes(rawShapes, 0)), []uint8{sectorTypeMode1, sectorTypeMode2Form1, sectorTypeMode2Form2}; !slices.Equal(got, want) {
+		t.Errorf("order = %v; want %v", got, want)
 	}
 }

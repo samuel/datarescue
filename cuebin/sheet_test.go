@@ -1,6 +1,7 @@
 package cuebin
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -163,5 +164,67 @@ func TestBinSectorSizeRefusals(t *testing.T) {
 		if got, err := BinSectorSize(tc.tracks); err == nil {
 			t.Errorf("%s: BinSectorSize = %d, nil; want an error", tc.name, got)
 		}
+	}
+}
+
+func parse(t *testing.T, text string) *Sheet {
+	t.Helper()
+	sheet, err := ParseSheet(strings.NewReader(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sheet
+}
+
+func TestTrackBoundsRefusesAudioFiles(t *testing.T) {
+	t.Parallel()
+	for format, ok := range map[string]bool{"BINARY": true, "MOTOROLA": true, "WAVE": false, "MP3": false, "AIFF": false} {
+		sheet := parse(t, "FILE \"a.bin\" "+format+"\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n")
+		if _, err := TrackBounds(sheet, 2352*10); (err == nil) != ok {
+			t.Errorf("%s: %v; want accepted = %v", format, err, ok)
+		}
+	}
+}
+
+// The gap between two sessions belongs to neither track.
+func TestTrackBoundsSessionGap(t *testing.T) {
+	t.Parallel()
+	sheet := parse(t, `FILE "a.bin" BINARY
+  REM SESSION 01
+  TRACK 01 MODE1/2352
+    INDEX 01 00:00:00
+    REM LEAD-OUT 00:00:10
+  REM SESSION 02
+  TRACK 02 MODE1/2352
+    INDEX 01 00:00:30
+`)
+	bounds, err := TrackBounds(sheet, 2352*50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][2]int64{{0, 10}, {30, 50}}; !slices.Equal(bounds, want) {
+		t.Errorf("bounds = %v; want %v", bounds, want)
+	}
+	if tr := sheet.Files[0].Tracks; tr[0].Session != 1 || tr[1].Session != 2 {
+		t.Errorf("sessions = %d, %d; want 1 and 2", tr[0].Session, tr[1].Session)
+	}
+}
+
+func TestDataBoundsLeaveOutThePregap(t *testing.T) {
+	t.Parallel()
+	sheet := parse(t, `FILE "a.bin" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 MODE1/2352
+    INDEX 00 00:00:20
+    INDEX 01 00:00:30
+`)
+	bounds, err := TrackBounds(sheet, 2352*50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := sheet.Files[0].Tracks[1].DataBounds(bounds[1])
+	if err != nil || got != [2]int64{30, 50} {
+		t.Errorf("DataBounds = %v, %v; want 30-50", got, err)
 	}
 }

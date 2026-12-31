@@ -62,8 +62,9 @@ func (f *FileReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if f.err != nil {
 		return 0, f.err
 	}
-	ss := int64(f.r.sectorSize)
-	cooked := f.r.dataOffset == 0 && ss == UserDataSize
+	g := f.r.geom
+	ss := int64(g.SectorSize)
+	cooked := ss == UserDataSize
 	var n int
 	for n < len(p) {
 		pos := off + int64(n)
@@ -73,24 +74,35 @@ func (f *FileReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		i := sort.Search(len(f.starts), func(i int) bool { return f.starts[i] > pos }) - 1
 		x := f.extents[i]
 		within := pos - f.starts[i]
-		inner := within % UserDataSize
+		payload := x.SectorData()
+		inner := within % payload
 		chunk := min(int64(len(p)-n), x.Size-within)
 		// A cooked image holds an extent's payload contiguously. A raw one
 		// wraps each sector's payload in a header and EDC/ECC, so it is read a
 		// sector at a time.
 		if !cooked {
-			chunk = min(chunk, UserDataSize-inner)
+			chunk = min(chunk, payload-inner)
 		}
-		at := (x.LBA+within/UserDataSize)*ss + int64(f.r.dataOffset) + inner
+		start := (x.LBA+within/payload)*ss + int64(g.DataOffset)
+		if g.XA {
+			// A subheader that will not read says nothing about the payload.
+			var sub [subheaderSize]byte
+			if m, _ := f.r.ra.ReadAt(sub[:], start-subheaderSize); m == len(sub) {
+				if err := checkForm(sub[:], x.Form2); err != nil {
+					return n, &SectorReadError{LBA: x.LBA + within/payload, Offset: f.starts[i] + within - inner, Err: err}
+				}
+			}
+		}
+		at := start + inner
 		m, err := f.r.ra.ReadAt(p[n:n+int(chunk)], at)
 		n += m
 		if err != nil && int64(m) < chunk {
 			failed := within + int64(m) // the first byte not read, within the extent
-			sec := failed / UserDataSize
+			sec := failed / payload
 			return n, &SectorReadError{
 				LBA:    x.LBA + sec,
-				Offset: f.starts[i] + sec*UserDataSize,
-				N:      int(failed % UserDataSize),
+				Offset: f.starts[i] + sec*payload,
+				N:      int(failed % payload),
 				Err:    err,
 			}
 		}

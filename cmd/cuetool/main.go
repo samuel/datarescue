@@ -80,6 +80,9 @@ func loadSheet(cuePath string) (*cuebin.Sheet, *cuebin.CueFile, string, error) {
 		return nil, nil, "", errors.New("multi-file cue sheets are not supported")
 	}
 	cf := &sheet.Files[0]
+	if err := cf.CheckFormat(); err != nil {
+		return nil, nil, "", err
+	}
 	return sheet, cf, cuebin.BinPath(cuePath, cf.Path), nil
 }
 
@@ -181,6 +184,9 @@ func printReport(binPath, mapFile string, tracks []cuebin.CueTrack, vr *cuebin.V
 	}
 	if vr.SizeUnaligned {
 		fmt.Printf("WARNING: file size is not a multiple of %d bytes\n", vr.SectorSize)
+	}
+	if vr.GapSectors > 0 {
+		fmt.Printf("%d sectors between sessions hold no data and were not checked\n", vr.GapSectors)
 	}
 	fmt.Println()
 
@@ -338,6 +344,7 @@ type jsonReport struct {
 	MapFile      string          `json:"map_file,omitempty"`
 	TotalSectors int64           `json:"total_sectors"`
 	SectorSize   int             `json:"sector_size"`
+	GapSectors   int64           `json:"session_gap_sectors,omitempty"`
 	Structural   jsonStructural  `json:"structural"`
 	Filesystem   *jsonFilesystem `json:"filesystem,omitempty"`
 	AudioTracks  []jsonAudio     `json:"audio_tracks,omitempty"`
@@ -402,6 +409,7 @@ func printJSON(binPath, mapFile string, vr *cuebin.VerifyResult, fsr *cuebin.FSR
 		MapFile:      mapBase,
 		TotalSectors: vr.TotalSectors,
 		SectorSize:   vr.SectorSize,
+		GapSectors:   vr.GapSectors,
 		Structural: jsonStructural{
 			PartialSector: vr.SizeUnaligned,
 			BadSync:       vr.BadSync,
@@ -554,6 +562,13 @@ func runExport(args []string) int {
 	for i, tr := range cf.Tracks {
 		if len(wanted) > 0 && !wanted[tr.Number] {
 			continue
+		}
+		if !cuebin.IsAudio(tr.Mode) {
+			if bounds[i], err = tr.DataBounds(bounds[i]); err != nil {
+				log.Printf("error: %v", err)
+				failed++
+				continue
+			}
 		}
 		startLBA, endLBA := bounds[i][0], bounds[i][1]
 

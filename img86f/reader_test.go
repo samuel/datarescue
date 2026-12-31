@@ -14,6 +14,12 @@ func TestCRC16(t *testing.T) {
 	}
 }
 
+func decodeMFMByte(hi, lo byte) byte {
+	s := &bitStream{data: []byte{hi, lo}, bits: 16}
+	b, _ := s.decode(0, 1)
+	return b[0]
+}
+
 func TestDecodeMFMByte(t *testing.T) {
 	// 0x4E (gap fill) MFM-encodes to 0x92 0x54
 	got := decodeMFMByte(0x92, 0x54)

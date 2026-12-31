@@ -25,6 +25,7 @@ func FuzzSheet(f *testing.F) {
 `, int64(2000*2352))
 	f.Add("FILE \"d.bin\" BINARY\n  TRACK 01 MODE2/2336\n    INDEX 01 00:00:00\n", int64(2336))
 	f.Add("FILE \"d.bin\" BINARY\n  TRACK 01 AUDIO\n", int64(0))
+	f.Add("FILE d.bin BINARY\n REM SESSION 01\n TRACK 01 MODE1/2352\n INDEX 01 00:00:00\n REM LEAD-OUT 00:00:02\n REM SESSION 02\n TRACK 02 MODE1/2352\n INDEX 01 00:00:05\n", int64(2352*9))
 	f.Add("", int64(0))
 	f.Add("TRACK 01 AUDIO", int64(-1))
 
@@ -58,9 +59,12 @@ func FuzzSheet(f *testing.F) {
 			if b[0] < 0 || b[1] < b[0] {
 				t.Fatalf("track %d bounds = %v; a track cannot start before zero or end before it starts", i+1, b)
 			}
-			if i > 0 && b[0] != bounds[i-1][1] {
-				t.Fatalf("track %d starts at %d where track %d ends at %d; the bounds must be contiguous",
-					i+1, b[0], i, bounds[i-1][1])
+			if i > 0 {
+				// Only a lead-out leaves a gap between two tracks.
+				end := bounds[i-1][1]
+				if b[0] < end || (b[0] > end && sheet.Files[0].Tracks[i-1].LeadOut == nil) {
+					t.Fatalf("track %d starts at %d where track %d ends at %d", i+1, b[0], i, end)
+				}
 			}
 			// Only the last track is bounded by the file; the others come from
 			// the sheet's own addresses and may point to sectors past its end.

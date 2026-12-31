@@ -48,8 +48,11 @@ type Track struct {
 type TOC struct {
 	FirstTrack uint8
 	LastTrack  uint8
-	LeadOutLBA int64
+	LeadOutLBA int64 // the last session's
 	Tracks     []Track
+	// LeadOuts is where each session's data ends, by session number. It is nil
+	// when the drive does not report them.
+	LeadOuts map[uint8]int64
 	// NotCD records that the platform established the medium is not a CD while
 	// reading the TOC, instead of leaving it to be inferred from the lead-out.
 	// macOS attaches its CD ioctls to CD media only, so a DVD's device node
@@ -155,9 +158,33 @@ func (t *TOC) LastDataSession() (session uint8, firstTrackIdx int) {
 	return session, firstTrackIdx
 }
 
+// SessionEnd returns where a session's data ends: at its lead-out, or where the
+// next session starts when the drive did not report one.
+func (t *TOC) SessionEnd(session uint8) int64 {
+	end := t.LeadOutLBA
+	if l, ok := t.LeadOuts[session]; ok && l > 0 {
+		end = min(end, l)
+	}
+	for _, tr := range t.Tracks {
+		if tr.Session > session {
+			end = min(end, tr.StartLBA)
+		}
+	}
+	return end
+}
+
+// InSessionGap reports whether lba is between two sessions: past the lead-out
+// of one and before the first track of the next. Nothing is recorded there that
+// a drive can return.
+func (t *TOC) InSessionGap(lba int64) bool {
+	tr, ok := t.TrackAt(lba)
+	return ok && lba >= t.SessionEnd(tr.Session)
+}
+
 type Device interface {
 	TOC() (TOC, error)
-	// ReadSector reads 2048 bytes of user data from a data-track sector.
+	// ReadSector reads 2048 bytes of user data from a data-track sector, in
+	// Mode 1 or Mode 2 Form 1.
 	ReadSector(lba int64) ([]byte, error)
 	// ReadRawSector reads a full 2352-byte raw sector. trackType must match the
 	// real track type, as data and audio sectors are addressed differently.

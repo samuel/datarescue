@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fstool -names` picks which names an ISO 9660 disc is read with.
 - `1steptool` restores files whose catalog row was lost, as `file-NNNNNNNN.bin`,
   and uses a disk whose header is damaged.
+- CD-ROM XA (Mode 2) discs: `fstool` and `cuetool` read their filesystems,
+  `cuetool verify` checks the EDC of Form 1 and Form 2 sectors, and `cuetool
+  export` writes a Form 1 track as an ordinary ISO. Form 2 files, as on a Video
+  CD, are extracted in full.
+- `fstool` opens an image of 2336-byte sectors.
 - `disctool rip` stops cleanly on an interrupt, writing the map and cue sheet
   for the sectors it read.
 
@@ -52,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extended partition's chain is broken.
 - `qictool extract` and `verify` report the range of a file that comes from a
   segment whose compressed data is damaged, and count the file as unsound.
+- `disctool rip -format iso` rips only data: it ends at the audio track after it,
+  and `-session N` no longer starts at an audio track.
+- `disctool rip` writes a Mode 2 disc as BIN/CUE unless told otherwise.
+- `cuetool` refuses a cue sheet whose file is not `BINARY`, and leaves a data
+  track's in-file pregap out of its ISO.
+- `iso.OpenReaderWithSectorSize` accepts 2336. `iso.Geometries` replaces
+  `iso.DataOffset` and `iso.ReadUserData`, and `iso.Extent` has `Form2`.
 - `extfs.FS.Diagnostics` returns `[]extfs.Diagnostic`.
 - FAT short names are decoded as code page 437.
 - `fat.Table.Cluster`, `fat.FAT.OpenClusterChain` and `fat.FAT.ChainExtents`
@@ -60,6 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 86F: a sector with a CRC error could be returned as good data.
+- 86F: sectors not aligned to the image's bytes, or lying across the index hole,
+  were not found; a bad copy of a sector could hide a good one; and a track
+  shorter than the nominal length was an error.
+- `disctool`: the gap between two sessions was read sector by sector and counted
+  as bad, and recordable discs could report tracks that do not exist.
+- `cuetool verify` blamed a fragmented file for damage to the files between its
+  parts, reported silence as repeated sectors, and took sectors the rip had
+  zero-filled for a sign of a stale map.
 - 1-Step: a lost or damaged catalog row moved the rest of its file. It now leaves
   a recorded hole, and unreadable numbers in the catalog are reported.
 - QIC: scanning past an unreadable segment lost files after it and merged others,

@@ -33,7 +33,7 @@ func (*Driver) Summary() string { return "ISO 9660" }
 // the probe cannot decide.
 func (d *Driver) Flags(fs *fstool.FlagSet) {
 	fs.IntVar(&d.sectorSize, "sector-size", 0,
-		"bytes per sector: 2048 (cooked) or 2352 (raw); 0 probes both")
+		"bytes per sector: 2048 (cooked), 2352 (raw) or 2336 (Mode 2 without its header); 0 probes them all")
 	fs.StringVar(&d.names, "names", "",
 		"names to use: joliet, rockridge or iso (8.3); empty picks the best the disc has")
 }
@@ -41,7 +41,7 @@ func (d *Driver) Flags(fs *fstool.FlagSet) {
 // ValidateFlags checks the sector size and the names.
 func (d *Driver) ValidateFlags() error {
 	if d.sectorSize != 0 && !slices.Contains(iso.SectorSizes, d.sectorSize) {
-		return fmt.Errorf("-sector-size %d: must be 2048 or 2352", d.sectorSize)
+		return fmt.Errorf("-sector-size %d: must be 2048, 2352 or 2336", d.sectorSize)
 	}
 	if d.names != "" && !slices.Contains([]string{"joliet", "rockridge", "iso"}, d.names) {
 		return fmt.Errorf("-names %q: must be joliet, rockridge or iso", d.names)
@@ -226,26 +226,23 @@ func (v *volume) Open(e fstool.Entry) (fstool.Reader, error) {
 // Damage is how much of an entry's data lies in ranges the rescue never
 // recovered.
 //
-// It is counted in the file's own bytes, not the image's. A raw sector is 2352
-// bytes on the medium but holds only 2048 of the file's, and a loss in medium
-// bytes next to a size in file bytes invites the wrong subtraction.
+// It is counted in the file's own bytes, not the image's. A raw sector takes up
+// more bytes than it holds of the file, and a loss in medium bytes next to a
+// size in file bytes invites the wrong subtraction.
 func (v *volume) Damage(e fstool.Entry) (int64, int) {
 	k, ok := e.Key.(key)
 	if !ok || v.im.MapPath == "" || e.Symlink != "" {
 		return 0, 0
 	}
 	ss := int64(v.r.SectorSize())
-	dataOffset, err := iso.DataOffset(v.r.SectorSize())
-	if err != nil {
-		return 0, 0
-	}
-	dataOff := int64(dataOffset)
+	dataOff := int64(v.r.Geometry().DataOffset)
 	var lost int64
 	var ranges int
 	for _, x := range k.e.Extents {
 		if x.LBA <= 0 || x.Size <= 0 {
 			continue
 		}
+		payload := x.SectorData()
 		off, length := v.r.ExtentBytes(x)
 		// The extent is relative to the volume, and the map describes the image.
 		off += v.im.Offset
@@ -256,9 +253,9 @@ func (v *volume) Damage(e fstool.Entry) (int64, int) {
 			before := lost
 			start := b.Offset - off
 			for sec := max(start/ss, counted+1); sec <= (start+b.Size-1)/ss; sec++ {
-				read := min(max(start-sec*ss-dataOff, 0), iso.UserDataSize)
-				lost += max(min(iso.UserDataSize, x.Size-sec*iso.UserDataSize)-read, 0)
-				if read < iso.UserDataSize {
+				read := min(max(start-sec*ss-dataOff, 0), payload)
+				lost += max(min(payload, x.Size-sec*payload)-read, 0)
+				if read < payload {
 					counted = sec
 				}
 			}
@@ -309,7 +306,7 @@ func (v *volume) Info(w io.Writer) error {
 			p("%-14s %s", f.name, f.t.Format("2006-01-02 15:04:05 -07:00"))
 		}
 	}
-	p("Sector size:   %d bytes (%s)", v.r.SectorSize(), sectorKind(v.r.SectorSize()))
+	p("Sector size:   %d bytes (%s)", v.r.SectorSize(), sectorKind(v.r.Geometry()))
 	p("Sectors:       %d", v.r.TotalSectors())
 	p("Joliet:        %s", yesNo(v.r.HasJoliet()))
 	p("Rock Ridge:    %s", yesNo(v.r.HasRockRidge()))
@@ -317,11 +314,14 @@ func (v *volume) Info(w io.Writer) error {
 	return nil
 }
 
-func sectorKind(n int) string {
-	if n == iso.UserDataSize {
-		return "cooked"
+func sectorKind(g iso.Geometry) string {
+	switch {
+	case g.XA:
+		return "raw, Mode 2"
+	case g.DataOffset > 0:
+		return "raw"
 	}
-	return "raw"
+	return "cooked"
 }
 
 func yesNo(b bool) string {

@@ -8,43 +8,92 @@ import (
 	"path/filepath"
 	"strings"
 
-	"samuelks.com/datarescue/cdrom"
 	"samuelks.com/datarescue/ddrescue"
+	"samuelks.com/datarescue/iso"
 )
 
 // wavHeaderSize is the RIFF/WAV header an exported audio track begins with.
 const wavHeaderSize = 44
 
-// userDataSlice returns the [offset, offset+size) byte range of user data
-// within a single raw sector for the given track mode.
+// payload is where a sector's user data is.
+type payload struct{ offset, size int }
+
+// userData returns where the user data of a track's sectors is.
 //
-// Both raw modes carry their data straight after the 16-byte sync and header. A
-// MODE1 sector uses its last 288 bytes for EDC and ECC, leaving 2048 bytes of
-// user data. A MODE2 sector, as a cue sheet defines it, has no such trailer, so
-// all 2336 remaining bytes are user data, subheader included. Offset 24 is
-// where Mode 2 Form 1's 2048-byte payload starts, and reading 2336 bytes from
-// there would run off the end of the sector.
-func userDataSlice(mode string) (offset, size int, err error) {
+// The sectors themselves settle it, since a cue sheet can name the wrong mode;
+// the first one whose EDC proves it is Mode 1 is enough. On a CD-ROM XA disc each has a
+// subheader and one of two forms. A track that is all Form 1 gives 2048 bytes a
+// sector, which is an ordinary ISO image, and one that is all Form 2 gives
+// 2324. One that mixes them, or has no subheaders, keeps the whole 2336 bytes
+// after the header: any single payload size would drop data from some of its
+// sectors.
+func userData(ra io.ReaderAt, blocks []ddrescue.Block, startLBA, endLBA int64, mode string, binSectorSize int) (payload, error) {
+	var header int
+	var isMode1 bool
 	switch strings.ToUpper(mode) {
 	case "MODE1/2352":
-		return 16, 2048, nil
-	case "MODE2/2352", "CDI/2352":
-		return 16, 2336, nil
+		header, isMode1 = rawHeaderSize, true
 	case "MODE1/2048", "MODE2/2048":
-		// The whole sector in the file is already user data.
-		return 0, cdrom.DataSectorSize, nil
-	case "MODE2/2336", "CDI/2336":
-		return 0, 2336, nil
+		return payload{0, iso.UserDataSize}, nil
 	case "MODE2/2324":
-		return 0, 2324, nil
+		return payload{0, iso.Form2DataSize}, nil
+	case "MODE2/2352", "CDI/2352":
+		header = rawHeaderSize
+	case "MODE2/2336", "CDI/2336":
+	default:
+		// Guessing (0, 2048) for an unfamiliar mode would silently export the
+		// wrong bytes.
+		return payload{}, fmt.Errorf("cuebin: cannot export a track in mode %q", mode)
 	}
-	// Guessing (0, 2048) for an unfamiliar mode would silently drift 16 bytes
-	// per sector on a legal MODE2/2336 cue.
-	return 0, 0, fmt.Errorf("cuebin: cannot export a track in mode %q", mode)
+
+	var form1, form2, form2Data, formless int
+	buf := make([]byte, binSectorSize)
+	for lba := startLBA; lba < endLBA; lba++ {
+		off := lba * int64(binSectorSize)
+		if len(unrecovered(blocks, off, int64(binSectorSize))) > 0 {
+			continue
+		}
+		if _, err := ra.ReadAt(buf, off); err != nil {
+			return payload{}, fmt.Errorf("cuebin: read sector %d: %w", lba, err)
+		}
+		kind, edc := checkSector(buf, mode)
+		if isMode1 && edc != edcGood {
+			continue
+		}
+		switch kind {
+		case kindMode1:
+			if isMode1 {
+				return payload{header, iso.UserDataSize}, nil
+			}
+		case kindForm1:
+			if edc == edcGood {
+				form1++
+			}
+		case kindForm2:
+			form2++
+			if !allZero(buf[header+subheaderSize : header+subheaderSize+iso.Form2DataSize]) {
+				form2Data++
+			}
+		case kindFormless:
+			formless++
+		case kindUnknown:
+		}
+	}
+	switch {
+	// Empty Form 2 sectors pad the end of a Form 1 track and hold nothing to
+	// lose.
+	case form1 > 0 && form2Data == 0:
+		return payload{header + subheaderSize, iso.UserDataSize}, nil
+	case form1 == 0 && form2 > formless:
+		return payload{header + subheaderSize, iso.Form2DataSize}, nil
+	case isMode1 && form2 == 0:
+		return payload{header, iso.UserDataSize}, nil
+	}
+	return payload{header, mode2Size}, nil
 }
 
 // ExtractDataTrack writes the user data of sectors [startLBA, endLBA) to w,
-// stripping the sector headers for the given mode, and returns the map of the
+// stripping what surrounds it in each sector, and returns the map of the
 // exported file's own bytes.
 //
 // The bytes are read unchecked and the holes are taken from blocks rather than
@@ -58,10 +107,11 @@ func userDataSlice(mode string) (offset, size int, err error) {
 // different fault from a range the rescue never recovered (the export would
 // simply be missing bytes), so it is reported rather than filled.
 func ExtractDataTrack(ra io.ReaderAt, blocks []ddrescue.Block, startLBA, endLBA int64, mode string, binSectorSize int, w io.Writer) (*TrackMap, error) {
-	uOff, uSize, err := userDataSlice(mode)
+	data, err := userData(ra, blocks, startLBA, endLBA, mode, binSectorSize)
 	if err != nil {
 		return nil, err
 	}
+	uOff, uSize := data.offset, data.size
 	tm := newTrackMap(blocks, int64(uSize))
 	buf := make([]byte, binSectorSize)
 
@@ -70,7 +120,7 @@ func ExtractDataTrack(ra io.ReaderAt, blocks []ddrescue.Block, startLBA, endLBA 
 		if _, err := ra.ReadAt(buf, inOff); err != nil {
 			return tm, fmt.Errorf("cuebin: read sector %d: %w", lba, err)
 		}
-		payload := buf[uOff : uOff+uSize]
+		out := buf[uOff : uOff+uSize]
 		outOff := (lba - startLBA) * int64(uSize)
 		// Only the user-data slice is checked. If a sector's payload was
 		// recovered but its ECC was not, the payload is real data and the map
@@ -78,11 +128,11 @@ func ExtractDataTrack(ra io.ReaderAt, blocks []ddrescue.Block, startLBA, endLBA 
 		// its loss says nothing about the bytes that are there.
 		for _, b := range unrecovered(blocks, inOff+int64(uOff), int64(uSize)) {
 			rel := b.Offset - (inOff + int64(uOff))
-			clear(payload[rel : rel+b.Size])
+			clear(out[rel : rel+b.Size])
 			tm.fail(outOff+rel, b.Size)
 		}
 		tm.done(outOff + int64(uSize))
-		if _, err := w.Write(payload); err != nil {
+		if _, err := w.Write(out); err != nil {
 			return tm, fmt.Errorf("cuebin: write sector %d: %w", lba, err)
 		}
 	}

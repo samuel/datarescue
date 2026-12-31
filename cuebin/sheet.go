@@ -37,6 +37,12 @@ type CueTrack struct {
 	Pregap  *MSF
 	Postgap *MSF
 	Indices []Index
+	// Session is the session a REM SESSION line puts the track in, or 0.
+	Session int
+	// LeadOut is where the session this track ends stops in the file, from a
+	// REM LEAD-OUT line. What follows it, up to the next track, is the gap
+	// between the sessions.
+	LeadOut *MSF
 }
 
 // StartLBA returns the LBA of INDEX 01 (the logical track start).
@@ -66,6 +72,7 @@ func ParseSheet(r io.Reader) (*Sheet, error) {
 	var sheet Sheet
 	var curFile *CueFile
 	var curTrack *CueTrack
+	var session int
 
 	scanner := bufio.NewScanner(r)
 	var lineNum int
@@ -82,7 +89,10 @@ func ParseSheet(r io.Reader) (*Sheet, error) {
 		}
 
 		switch strings.ToUpper(fields[0]) {
-		case "REM", "CATALOG", "CDTEXTFILE", "TITLE", "PERFORMER", "SONGWRITER", "ISRC":
+		case "REM":
+			parseRemark(fields[1:], &session, curTrack)
+
+		case "CATALOG", "CDTEXTFILE", "TITLE", "PERFORMER", "SONGWRITER", "ISRC":
 			// informational directives — skip
 
 		case "FILE":
@@ -112,7 +122,7 @@ func ParseSheet(r io.Reader) (*Sheet, error) {
 			if err != nil {
 				return nil, fmt.Errorf("cuebin: line %d: invalid track number %q", lineNum, fields[1])
 			}
-			curTrack = &CueTrack{Number: n, Mode: strings.ToUpper(fields[2])}
+			curTrack = &CueTrack{Number: n, Mode: strings.ToUpper(fields[2]), Session: session}
 
 		case "INDEX":
 			if curTrack == nil {
@@ -174,6 +184,35 @@ func ParseSheet(r io.Reader) (*Sheet, error) {
 	return &sheet, nil
 }
 
+// parseRemark reads the remarks that describe a multisession disc. Any other
+// remark, and a malformed one, is only a comment.
+func parseRemark(fields []string, session *int, curTrack *CueTrack) {
+	if len(fields) < 2 {
+		return
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "SESSION":
+		if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+			*session = n
+		}
+	case "LEAD-OUT":
+		if msf, err := parseMSF(fields[1]); err == nil && curTrack != nil {
+			curTrack.LeadOut = &msf
+		}
+	}
+}
+
+// CheckFormat returns an error for a file that does not hold sectors. An audio
+// file has a header and possibly compression, and read as sectors it would be
+// noise at the wrong offsets.
+func (f *CueFile) CheckFormat() error {
+	switch f.Format {
+	case "BINARY", "MOTOROLA":
+		return nil
+	}
+	return fmt.Errorf("cuebin: %s is a %s file; only BINARY files are supported", f.Path, f.Format)
+}
+
 // TrackBounds returns the [startLBA, endLBA) of each track, given the BIN's
 // size in bytes: the last track runs to the end of the file, and only the
 // caller holding the file knows where that is. Sheets referencing more than one
@@ -182,58 +221,84 @@ func TrackBounds(sheet *Sheet, binSize int64) ([][2]int64, error) {
 	if len(sheet.Files) != 1 {
 		return nil, errors.New("cuebin: multi-file cue sheets are not supported")
 	}
-	cf := sheet.Files[0]
+	cf := &sheet.Files[0]
+	if err := cf.CheckFormat(); err != nil {
+		return nil, err
+	}
+	return trackBounds(cf.Tracks, binSize)
+}
 
-	binSS, err := BinSectorSize(cf.Tracks)
+func trackBounds(tracks []CueTrack, binSize int64) ([][2]int64, error) {
+	binSS, err := BinSectorSize(tracks)
 	if err != nil {
 		return nil, err
 	}
 	totalSectors := binSize / int64(binSS)
 
-	bounds := make([][2]int64, len(cf.Tracks))
-	for i := range cf.Tracks {
-		// Track start
-		if i == 0 {
-			// First track always starts at LBA 0 in the BIN.
-			bounds[i][0] = 0
-		} else {
-			// Subsequent tracks start exactly where the previous track ended.
-			bounds[i][0] = bounds[i-1][1]
-		}
-
-		// Track end, which is where the next track's bytes begin in the file.
-		if i+1 < len(cf.Tracks) {
-			next := cf.Tracks[i+1]
-			// INDEX 01 is the logical start; an INDEX 00 before it is the
-			// in-file pregap and is where the next track's bytes really begin.
-			//
-			// PREGAP deliberately does not count. CDRWIN's PREGAP is silence
-			// the writer generates and is *not* in the data file; an in-file
-			// pregap is written as INDEX 00. Subtracting PREGAP would pull this
-			// track's end back by its length, shift every later boundary by the
-			// same amount and, with both PREGAP and INDEX 00 on one track,
-			// produce a negative boundary.
-			endLBA, err := next.StartLBA()
+	bounds := make([][2]int64, len(tracks))
+	for i := range tracks {
+		tr := &tracks[i]
+		// The first track starts with the file, and the others where their own
+		// bytes begin, which is where the track before them ends unless there
+		// is a gap between two sessions.
+		if i > 0 {
+			start, err := tr.fileStart()
 			if err != nil {
 				return nil, err
 			}
-			for _, idx := range next.Indices {
-				if idx.Number == 0 {
-					endLBA = min(endLBA, idx.Position.LBA())
-				}
+			bounds[i][0] = start
+		}
+
+		// The last track runs to the end of the file. If the BIN is shorter
+		// than the cue describes, the track is empty rather than negative,
+		// since truncated images are an expected input.
+		end := max(totalSectors, bounds[i][0])
+		if i+1 < len(tracks) {
+			if end, err = tracks[i+1].fileStart(); err != nil {
+				return nil, err
 			}
-			if endLBA < bounds[i][0] {
-				return nil, fmt.Errorf("cuebin: track %d ends at sector %d, before it starts at %d",
-					cf.Tracks[i].Number, endLBA, bounds[i][0])
-			}
-			bounds[i][1] = endLBA
-		} else {
-			// The last track runs to the end of the file. If the BIN is shorter
-			// than the cue describes, the track is empty rather than negative,
-			// since truncated images are an expected input.
-			bounds[i][1] = max(totalSectors, bounds[i][0])
+		}
+		if end < bounds[i][0] {
+			return nil, fmt.Errorf("cuebin: track %d ends at sector %d, before it starts at %d",
+				tr.Number, end, bounds[i][0])
+		}
+		if tr.LeadOut != nil && tr.LeadOut.LBA() > bounds[i][0] {
+			end = min(end, tr.LeadOut.LBA())
+		}
+		bounds[i][1] = end
+	}
+	return bounds, nil
+}
+
+// fileStart returns where the track's bytes begin in the file. INDEX 01 is the
+// logical start; an INDEX 00 before it is the in-file pregap.
+//
+// PREGAP deliberately does not count. CDRWIN's PREGAP is silence the writer
+// generates and is *not* in the data file. Subtracting it would shift every
+// later boundary by its length and, with both PREGAP and INDEX 00 on one track,
+// produce a negative boundary.
+func (t *CueTrack) fileStart() (int64, error) {
+	start, err := t.StartLBA()
+	if err != nil {
+		return 0, err
+	}
+	for _, idx := range t.Indices {
+		if idx.Number == 0 {
+			start = min(start, idx.Position.LBA())
 		}
 	}
+	return start, nil
+}
+
+// DataBounds returns the part of a data track that belongs in its ISO image.
+// It leaves out the pregap stored in the file, which holds no part of the
+// filesystem and would shift all of it.
+func (t *CueTrack) DataBounds(bounds [2]int64) ([2]int64, error) {
+	start, err := t.StartLBA()
+	if err != nil {
+		return bounds, err
+	}
+	bounds[0] = min(max(bounds[0], start), bounds[1])
 	return bounds, nil
 }
 

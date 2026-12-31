@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -94,9 +95,14 @@ func runRip(args []string) int {
 
 	useFormat := *format
 	if useFormat == "auto" {
-		if toc.HasAudio() {
+		switch {
+		case toc.HasAudio():
 			useFormat = "cuebin"
-		} else {
+		case !toc.NeedsCookedReads() && isMode2(dev, &toc):
+			// An ISO image has no room for a Form 2 sector's 2324 bytes.
+			log.Printf("the disc is recorded in Mode 2, which may hold sectors an ISO image cannot")
+			useFormat = "cuebin"
+		default:
 			useFormat = "iso"
 		}
 	}
@@ -132,6 +138,64 @@ func runRip(args []string) int {
 	return st.Code()
 }
 
+// isoRange returns the sectors an ISO image is made of: a session's data from
+// its first data track to the audio track, or the end of the session, after it.
+// Session 0 is the last one with data.
+func isoRange(toc *cdrom.TOC, session uint8) (start, end int64, err error) {
+	var first int
+	if session == 0 {
+		session, first = toc.LastDataSession()
+		if first < 0 {
+			return 0, 0, errors.New("no data tracks found on disc")
+		}
+	} else {
+		first = slices.IndexFunc(toc.Tracks, func(tr cdrom.Track) bool {
+			return tr.Session == session && tr.Type == cdrom.TrackTypeData
+		})
+		if first < 0 {
+			return 0, 0, fmt.Errorf("no data tracks found in session %d", session)
+		}
+	}
+	end = toc.SessionEnd(session)
+	for _, tr := range toc.Tracks[first:] {
+		if tr.Session != session || tr.Type != cdrom.TrackTypeAudio {
+			continue
+		}
+		end = min(end, tr.StartLBA)
+		if tr.Index0LBA != 0 {
+			end = min(end, tr.Index0LBA)
+		}
+	}
+	return toc.Tracks[first].StartLBA, end, nil
+}
+
+// trackStart returns the track of the given type that starts at lba.
+func trackStart(toc *cdrom.TOC, lba int64, typ cdrom.TrackType) (cdrom.Track, bool) {
+	tr, ok := toc.TrackAt(lba)
+	return tr, ok && tr.StartLBA == lba && tr.Type == typ
+}
+
+// isMode2 reports whether the disc's data is recorded in Mode 2, from the first
+// sector of its data that will read.
+func isMode2(dev cdrom.Device, toc *cdrom.TOC) bool {
+	const tries = 32
+	start, end, err := isoRange(toc, 0)
+	if err != nil {
+		return false
+	}
+	// The volume descriptor is likely to be the best kept place to look.
+	for lba := start + 16; lba < min(end, start+16+tries); lba++ {
+		raw, err := dev.ReadRawSector(lba, cdrom.TrackTypeData)
+		if err != nil {
+			continue
+		}
+		if mode := cdrom.SectorMode(raw); mode != 0 {
+			return mode == cdrom.Mode2
+		}
+	}
+	return false
+}
+
 func ripISO(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8, retries int, writeMap, force, verbose, cookedFallback bool) (st subcmd.Status, err error) {
 	if toc.HasAudio() {
 		log.Printf("warning: disc has audio tracks; they will be skipped in ISO output")
@@ -159,43 +223,13 @@ func ripISO(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath str
 			"support plain block reads")
 	}
 
-	_, firstTrackIdx := toc.LastDataSession()
-	if firstTrackIdx < 0 {
-		return st, errors.New("no data tracks found on disc")
+	startLBA, endLBA, err := isoRange(&toc, sessionNum)
+	if err != nil {
+		return st, err
 	}
-	// Override if user specified a session.
-	if sessionNum != 0 {
-		firstTrackIdx = -1
-		for i, tr := range toc.Tracks {
-			if tr.Session == sessionNum && tr.Type == cdrom.TrackTypeData {
-				if firstTrackIdx < 0 || tr.StartLBA < toc.Tracks[firstTrackIdx].StartLBA {
-					firstTrackIdx = i
-				}
-			}
-		}
-		if firstTrackIdx < 0 {
-			return st, fmt.Errorf("no data tracks found in session %d", sessionNum)
-		}
-		// Walk back to session start.
-		for i := firstTrackIdx - 1; i >= 0; i-- {
-			if toc.Tracks[i].Session == sessionNum {
-				firstTrackIdx = i
-			} else {
-				break
-			}
-		}
-	}
-
-	startLBA := toc.Tracks[firstTrackIdx].StartLBA
-	endLBA := toc.LeadOutLBA
-
-	// If there's a subsequent session, end at its start instead.
-	targetSession := toc.Tracks[firstTrackIdx].Session
-	for _, tr := range toc.Tracks {
-		if tr.Session > targetSession && tr.StartLBA < endLBA {
-			endLBA = tr.StartLBA
-		}
-	}
+	// Where the data ends at an audio track, its last sectors may be the
+	// audio track's pregap.
+	_, beforeAudio := trackStart(&toc, endLBA, cdrom.TrackTypeAudio)
 
 	total := endLBA - startLBA
 	if total <= 0 {
@@ -257,13 +291,25 @@ func ripISO(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath str
 
 	var badCount, fallbackCount int64
 	start := time.Now()
-	for lba := startLBA; lba < endLBA; lba++ {
+	for lba := startLBA; lba < startLBA+total; lba++ {
 		if ctx.Err() != nil {
 			fmt.Fprintf(os.Stderr, "\n")
 			return st, errors.Join(errInterrupted(lba-startLBA, total), w.Close())
 		}
 		outLBA := lba - startLBA // ISO is zero-based
 		data, viaFallback, err := sr.read(lba)
+		if err != nil && beforeAudio && toc.InPregap(lba) {
+			readAudio := func(lba int64) ([]byte, error) { return dev.ReadRawSector(lba, cdrom.TrackTypeAudio) }
+			// A drive can return a data sector as audio too, sync pattern
+			// included.
+			if audio, audioErr := readWithRetry(readAudio, lba, retries); audioErr == nil && cdrom.SectorMode(audio) == 0 {
+				fmt.Fprintf(os.Stderr, "\n")
+				log.Printf("the data ends at LBA %d; the %d sectors after it are the pregap of the audio track",
+					lba, endLBA-lba)
+				total = lba - startLBA
+				break
+			}
+		}
 		switch {
 		case err != nil:
 			if verbose {
@@ -382,12 +428,25 @@ func ripCueBin(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath 
 		}
 	}()
 
-	var badCount, pregapCount int64
+	var badCount, pregapCount, gapCount int64
 	start := time.Now()
 	for lba := startLBA; lba < endLBA; lba++ {
 		if ctx.Err() != nil {
 			fmt.Fprintf(os.Stderr, "\n")
 			return st, errors.Join(errInterrupted(lba-startLBA, total), w.Close())
+		}
+		if toc.InSessionGap(lba) {
+			next, ok := toc.NextTrackAfter(lba)
+			if !ok {
+				break
+			}
+			if err := w.WriteSessionGap(lba, next.StartLBA); err != nil {
+				_ = w.Close() //nolint:errcheck // write already failed; closing to release fd before returning
+				return st, err
+			}
+			gapCount += next.StartLBA - lba
+			lba = next.StartLBA - 1
+			continue
 		}
 		trackType := toc.TrackTypeAt(lba)
 		readRaw := func(lba int64) ([]byte, error) { return dev.ReadRawSector(lba, trackType) }
@@ -433,6 +492,9 @@ func ripCueBin(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath 
 		st.Degraded()
 	}
 	log.Printf("done: %d sectors, %d bad, %d of them in a pregap", total, badCount, pregapCount)
+	if gapCount > 0 {
+		log.Printf("%d sectors between sessions hold no data and were not read", gapCount)
+	}
 
 	return st, w.Close()
 }

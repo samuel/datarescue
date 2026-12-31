@@ -35,6 +35,7 @@ func FuzzOpen(f *testing.F) {
 	f.Add(hdr(0, map[int]uint32{0: 0xFFFFFFFF}, 512))
 	// The bitcell count is the one length not taken from the table.
 	f.Add(hdr(diskFlagBitcellCount, map[int]uint32{0: start}, 64))
+	f.Add(hdr(diskFlagBitcellCount|diskFlagSpeedup, map[int]uint32{0: start}, 64))
 	f.Add(make([]byte, fileHeaderSize))
 	f.Add([]byte{})
 

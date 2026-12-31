@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"syscall"
 	"unsafe"
 
@@ -37,16 +38,42 @@ const (
 // CDSectorArea flags (from IOCDTypes.h)
 const (
 	sectorAreaSync      = 0x80
+	sectorAreaSubHeader = 0x40
 	sectorAreaHeader    = 0x20
 	sectorAreaUser      = 0x10
 	sectorAreaAuxiliary = 0x08
 	sectorAreaRawData   = sectorAreaSync | sectorAreaHeader | sectorAreaUser | sectorAreaAuxiliary
+	// A Mode 2 sector also has a subheader, which has to be asked for.
+	sectorAreaRawMode2 = sectorAreaRawData | sectorAreaSubHeader
 )
 
 // Sector type constants from IOCDTypes.h.
 const (
-	sectorTypeCDDA  = 0x01
-	sectorTypeMode1 = 0x02
+	sectorTypeCDDA       = 0x01
+	sectorTypeMode1      = 0x02
+	sectorTypeMode2Form1 = 0x04
+	sectorTypeMode2Form2 = 0x05
+)
+
+// readShape is one way to ask for a sector. A drive returns a sector only when
+// it is of the type the request names.
+type readShape struct {
+	area, sectorType uint8
+	size             int
+}
+
+var (
+	audioShape = readShape{sectorAreaRawData, sectorTypeCDDA, RawSectorSize}
+	// The types a data sector can have, for a 2048-byte read and a raw one.
+	userShapes = []readShape{
+		{sectorAreaUser, sectorTypeMode1, DataSectorSize},
+		{sectorAreaUser, sectorTypeMode2Form1, DataSectorSize},
+	}
+	rawShapes = []readShape{
+		{sectorAreaRawData, sectorTypeMode1, RawSectorSize},
+		{sectorAreaRawMode2, sectorTypeMode2Form1, RawSectorSize},
+		{sectorAreaRawMode2, sectorTypeMode2Form2, RawSectorSize},
+	}
 )
 
 // dkCDRead mirrors dk_cd_read_t (32 bytes on 64-bit).
@@ -81,6 +108,9 @@ func ioctl(fd uintptr, req uintptr, arg uintptr) error {
 type darwinDevice struct {
 	f       *os.File
 	retries int
+	// lastType is the sector type the last data sector was read as, which the
+	// next one is most likely to have too.
+	lastType uint8
 }
 
 func Open(path string) (Device, error) {
@@ -171,24 +201,61 @@ func tocFromBlockGeometry(blockSize uint32, blockCount uint64) (TOC, error) {
 }
 
 func (d *darwinDevice) ReadSector(lba int64) ([]byte, error) {
+	return d.readData(lba, userShapes)
+}
+
+// readData reads a data sector whose type is not known: with the type that
+// worked last, retrying as usual, and then once with each of the others.
+func (d *darwinDevice) readData(lba int64, shapes []readShape) ([]byte, error) {
+	shapes = orderShapes(shapes, d.lastType)
+	var firstErr error
+	for i, sh := range shapes {
+		attempts := 1
+		if i == 0 {
+			attempts = d.retries
+		}
+		buf, err := d.readShape(lba, sh, attempts)
+		if err == nil {
+			d.lastType = sh.sectorType
+			return buf, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return nil, firstErr
+}
+
+// orderShapes puts the shape with the given sector type first.
+func orderShapes(shapes []readShape, sectorType uint8) []readShape {
+	i := slices.IndexFunc(shapes, func(s readShape) bool { return s.sectorType == sectorType })
+	if i <= 0 {
+		return shapes
+	}
+	return slices.Concat(shapes[i:i+1], shapes[:i], shapes[i+1:])
+}
+
+// readShape issues DKIOCCDREAD for one sector.
+func (d *darwinDevice) readShape(lba int64, sh readShape, attempts int) ([]byte, error) {
 	if lba < 0 {
 		return nil, fmt.Errorf("cdrom: negative LBA %d", lba)
 	}
-	buf := make([]byte, DataSectorSize)
+	buf := make([]byte, sh.size)
+	size := uint32(sh.size) //nolint:gosec // one of the two sector sizes
 	req := dkCDRead{
-		//nolint:gosec // lba was checked non-negative on entry
-		Offset:       uint64(lba) * DataSectorSize,
-		SectorArea:   sectorAreaUser,
-		SectorType:   sectorTypeMode1,
-		BufferLength: DataSectorSize,
-		Buffer:       uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
+		// The offset is into the virtual stream formed by the requested areas,
+		// so the stride is the size of what is asked for.
+		Offset:     uint64(lba) * uint64(size), //nolint:gosec // lba was checked non-negative on entry
+		SectorArea: sh.area,
+		SectorType: sh.sectorType,
+		Buffer:     uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
 	}
 	var lastErr error
-	for attempt := range d.retries {
+	for attempt := range attempts {
 		retryWait(attempt)
 		// The driver writes back how much it read, which can be short of a
 		// sector without an error.
-		req.BufferLength = DataSectorSize
+		req.BufferLength = size
 		err := ioctl(d.f.Fd(), ioctlCDRead, uintptr(unsafe.Pointer(&req))) //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
 		runtime.KeepAlive(buf)
 		if err != nil {
@@ -198,8 +265,8 @@ func (d *darwinDevice) ReadSector(lba int64) ([]byte, error) {
 			}
 			continue
 		}
-		if req.BufferLength != DataSectorSize {
-			lastErr = fmt.Errorf("cdrom: DKIOCCDREAD lba %d: %d of %d bytes read", lba, req.BufferLength, DataSectorSize)
+		if req.BufferLength != size {
+			lastErr = fmt.Errorf("cdrom: DKIOCCDREAD lba %d: %d of %d bytes read", lba, req.BufferLength, size)
 			continue
 		}
 		return buf, nil
@@ -236,54 +303,8 @@ func (d *darwinDevice) ReadSectorCooked(lba int64) ([]byte, error) {
 }
 
 func (d *darwinDevice) ReadRawSector(lba int64, trackType TrackType) ([]byte, error) {
-	if lba < 0 {
-		return nil, fmt.Errorf("cdrom: negative LBA %d", lba)
-	}
-	buf := make([]byte, RawSectorSize)
-	var req dkCDRead
 	if trackType == TrackTypeAudio {
-		// CDDA sectors use 2352-byte physical addressing.
-		req = dkCDRead{
-			//nolint:gosec // lba was checked non-negative on entry
-			Offset:       uint64(lba) * RawSectorSize,
-			SectorArea:   sectorAreaRawData,
-			SectorType:   sectorTypeCDDA,
-			BufferLength: RawSectorSize,
-			Buffer:       uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
-		}
-	} else {
-		// DKIOCCDREAD Offset is a byte offset into the virtual stream formed
-		// by the requested SectorArea, so for sectorAreaRawData (2352 bytes
-		// per sector) the stride is RawSectorSize, not DataSectorSize.
-		req = dkCDRead{
-			//nolint:gosec // lba was checked non-negative on entry
-			Offset:       uint64(lba) * RawSectorSize,
-			SectorArea:   sectorAreaRawData,
-			SectorType:   sectorTypeMode1,
-			BufferLength: RawSectorSize,
-			Buffer:       uintptr(unsafe.Pointer(&buf[0])), //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
-		}
+		return d.readShape(lba, audioShape, d.retries)
 	}
-	var lastErr error
-	for attempt := range d.retries {
-		retryWait(attempt)
-		// The driver writes back how much it read, which can be short of a
-		// sector without an error.
-		req.BufferLength = RawSectorSize
-		err := ioctl(d.f.Fd(), ioctlCDRead, uintptr(unsafe.Pointer(&req))) //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
-		runtime.KeepAlive(buf)
-		if err != nil {
-			lastErr = fmt.Errorf("cdrom: DKIOCCDREAD raw lba %d: %w", lba, err)
-			if !retryable(err) {
-				break
-			}
-			continue
-		}
-		if req.BufferLength != RawSectorSize {
-			lastErr = fmt.Errorf("cdrom: DKIOCCDREAD raw lba %d: %d of %d bytes read", lba, req.BufferLength, RawSectorSize)
-			continue
-		}
-		return buf, nil
-	}
-	return nil, lastErr
+	return d.readData(lba, rawShapes)
 }

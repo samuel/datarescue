@@ -1,10 +1,11 @@
 package cuebin
 
 import (
-	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"samuelks.com/datarescue/apm"
@@ -38,17 +39,48 @@ func (t FSType) String() string {
 
 // FileEntry describes one file's location on the disc.
 type FileEntry struct {
-	Path       string
+	Path string
+	// StartLBA and EndLBA are the first sector of the file and the one after
+	// its last. A fragmented file does not own everything between them; Sectors
+	// lists the runs it does.
 	StartLBA   int64
 	EndLBA     int64
+	Sectors    []SectorRange
 	BadSectors []int64
 	// MissingSectors counts the file's sectors past the end of the BIN.
 	MissingSectors int64
 }
 
+// SectorRange is the half-open range of sectors [Start, End).
+type SectorRange struct{ Start, End int64 }
+
+// setSectors records the sectors a file occupies. Ranges that touch are
+// merged, since two extents, or a file's two forks, can share a sector.
+func (fe *FileEntry) setSectors(ranges []SectorRange) {
+	slices.SortFunc(ranges, func(a, b SectorRange) int { return cmp.Compare(a.Start, b.Start) })
+	fe.Sectors = nil
+	for _, r := range ranges {
+		if r.End <= r.Start {
+			continue
+		}
+		if n := len(fe.Sectors); n > 0 && r.Start <= fe.Sectors[n-1].End {
+			fe.Sectors[n-1].End = max(fe.Sectors[n-1].End, r.End)
+			continue
+		}
+		fe.Sectors = append(fe.Sectors, r)
+	}
+	if n := len(fe.Sectors); n > 0 {
+		fe.StartLBA, fe.EndLBA = fe.Sectors[0].Start, fe.Sectors[n-1].End
+	}
+}
+
 // FullyLost reports whether every sector of the file is bad or missing.
 func (fe *FileEntry) FullyLost() bool {
-	return fe.Affected() && int64(len(fe.BadSectors))+fe.MissingSectors >= fe.EndLBA-fe.StartLBA
+	var total int64
+	for _, r := range fe.Sectors {
+		total += r.End - r.Start
+	}
+	return fe.Affected() && int64(len(fe.BadSectors))+fe.MissingSectors >= total
 }
 
 // FSResult holds the outcome of filesystem detection and traversal.
@@ -83,14 +115,16 @@ func (r *FSResult) checkEnd(end int64, vr *VerifyResult) {
 		end, vr.TotalSectors, r.MissingSectors)
 }
 
-// mark records which sectors of [start, end) are bad.
-func (fe *FileEntry) mark(start, end int64, vr *VerifyResult) {
-	for s := start; s < min(end, vr.TotalSectors); s++ {
-		if vr.Sectors[s].MapBad || vr.Sectors[s].BadEDC || vr.Sectors[s].Unreadable {
-			fe.BadSectors = append(fe.BadSectors, s)
+// mark records which of the file's sectors are bad.
+func (fe *FileEntry) mark(vr *VerifyResult) {
+	for _, r := range fe.Sectors {
+		for s := r.Start; s < min(r.End, vr.TotalSectors); s++ {
+			if vr.Sectors[s].MapBad || vr.Sectors[s].BadEDC || vr.Sectors[s].Unreadable {
+				fe.BadSectors = append(fe.BadSectors, s)
+			}
 		}
+		fe.MissingSectors += max(r.End-max(r.Start, vr.TotalSectors), 0)
 	}
-	fe.MissingSectors += max(end-max(start, vr.TotalSectors), 0)
 }
 
 // Affected reports whether any of the file was lost.
@@ -123,6 +157,8 @@ func CheckFilesystem(src *Source, tracks []CueTrack, vr *VerifyResult) *FSResult
 	if isoErr == nil {
 		return buildISOFSResult(r, vr)
 	}
+	// Opening the reader has already accepted the sector size.
+	geoms, _ := iso.Geometries(sectorSize)
 
 	res := &FSResult{Type: FSUnknown}
 	// "The volume descriptor was never recovered" and "this disc carries no ISO
@@ -132,26 +168,30 @@ func CheckFilesystem(src *Source, tracks []CueTrack, vr *VerifyResult) *FSResult
 	}
 
 	// Try Apple Partition Map / HFS.
-	sec0, err := iso.ReadUserData(ra, 0, sectorSize)
-	if err != nil {
-		// The map does not need sector 0, so look for it. Returning FSUnknown
-		// silently would claim the disc has no filesystem.
-		if out := parseAPM(ra, sectorSize, vr); out.Type == FSHFS {
-			out.Issues = append(res.Issues, out.Issues...)
-			return out
-		}
-		res.addIssue("sector 0 would not read, and no partition map was found: %s", err)
-		return res
-	}
+	//
 	// A driver descriptor record in sector 0 says this is an Apple-formatted
 	// disc. The map is then parsed structurally: one disc in this archive
 	// carries the string "Apple_HFS" six times, only one of which is an entry.
-	if len(sec0) >= 2 && bytes.Equal(sec0[0:2], apm.DriverSignature[:]) {
-		out := parseAPM(ra, sectorSize, vr)
-		out.Issues = append(res.Issues, out.Issues...)
-		return out
+	var sec0Err error
+	for _, g := range geoms {
+		sr := &sectorReader{ra: ra, geom: g}
+		var sig [2]byte
+		_, err := sr.ReadAt(sig[:], 0)
+		if err == nil && sig != apm.DriverSignature {
+			continue
+		}
+		out := parseAPM(sr, vr)
+		if err == nil || out.Type == FSHFS {
+			out.Issues = append(res.Issues, out.Issues...)
+			return out
+		}
+		// The map does not need sector 0, so it was looked for anyway.
+		sec0Err = err
 	}
-
+	if sec0Err != nil {
+		// Returning FSUnknown silently would claim the disc has no filesystem.
+		res.addIssue("sector 0 would not read, and no partition map was found: %s", sec0Err)
+	}
 	return res
 }
 
@@ -166,21 +206,14 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 		if e.IsDir || e.Symlink != "" {
 			return nil
 		}
-		// StartLBA and EndLBA span every extent, as they do for an HFS fork;
-		// the bad sectors are taken from the extents themselves.
 		entry := FileEntry{Path: e.Path}
-		for i, x := range e.Extents {
-			end := x.LBA + (x.Size+iso.UserDataSize-1)/iso.UserDataSize
-			if i == 0 || x.LBA < entry.StartLBA {
-				entry.StartLBA = x.LBA
-			}
-			if i == 0 || end > entry.EndLBA {
-				entry.EndLBA = end
-			}
-			if vr == nil {
-				continue
-			}
-			entry.mark(x.LBA, end, vr)
+		ranges := make([]SectorRange, 0, len(e.Extents))
+		for _, x := range e.Extents {
+			ranges = append(ranges, SectorRange{x.LBA, x.LBA + x.Sectors()})
+		}
+		entry.setSectors(ranges)
+		if vr != nil {
+			entry.mark(vr)
 		}
 		res.Files = append(res.Files, entry)
 		return nil
@@ -205,9 +238,8 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 // It carries no base offset: apm.ReadMap and hfs.Open both take one, so they
 // handle a partition that begins part way into a 2048-byte sector.
 type sectorReader struct {
-	ra         io.ReaderAt
-	sectorSize int // as the image stores a sector
-	dataOffset int // where that sector's user data starts
+	ra   io.ReaderAt
+	geom iso.Geometry
 }
 
 func (sr *sectorReader) ReadAt(p []byte, off int64) (int, error) {
@@ -216,7 +248,7 @@ func (sr *sectorReader) ReadAt(p []byte, off int64) (int, error) {
 		currentOff := off + int64(totalRead)
 		sector := currentOff / iso.UserDataSize
 		inSector := currentOff % iso.UserDataSize
-		binOffset := sector*int64(sr.sectorSize) + int64(sr.dataOffset) + inSector
+		binOffset := sector*int64(sr.geom.SectorSize) + int64(sr.geom.DataOffset) + inSector
 
 		toRead := min(int64(len(p)-totalRead), iso.UserDataSize-inSector)
 
@@ -231,15 +263,8 @@ func (sr *sectorReader) ReadAt(p []byte, off int64) (int, error) {
 
 // parseAPM walks an Apple partition map and looks inside the HFS volumes it
 // lists.
-func parseAPM(ra io.ReaderAt, sectorSize int, vr *VerifyResult) *FSResult {
+func parseAPM(sr *sectorReader, vr *VerifyResult) *FSResult {
 	res := &FSResult{Type: FSApplePartitionMap}
-
-	dataOffset, err := iso.DataOffset(sectorSize)
-	if err != nil {
-		res.addIssue("%s", err)
-		return res
-	}
-	sr := &sectorReader{ra: ra, sectorSize: sectorSize, dataOffset: dataOffset}
 
 	m, err := apm.ReadMap(sr, 0)
 	if err != nil {
@@ -320,7 +345,7 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 		entry := FileEntry{Path: strings.Join(e.Path, "/")}
 		// Check both forks: a file whose resource fork sits on a bad sector is
 		// affected, and checking only the data fork would report it clean.
-		first := true
+		var sectors []SectorRange
 		for _, ref := range []hfs.ForkRef{e.DataFork(), e.ResourceFork()} {
 			if ref.Size == 0 {
 				continue
@@ -337,21 +362,17 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 				// The volume's own base is already in ImageOffset, so an extent
 				// inside a partition that does not begin on a sector boundary
 				// lands in the sector that really holds it.
-				lba := rg.ImageOffset / iso.UserDataSize
-				end := (rg.ImageOffset + rg.Length + iso.UserDataSize - 1) / iso.UserDataSize
-				if first || lba < entry.StartLBA {
-					entry.StartLBA = lba
-				}
-				if first || end > entry.EndLBA {
-					entry.EndLBA = end
-				}
-				first = false
+				sectors = append(sectors, SectorRange{
+					Start: rg.ImageOffset / iso.UserDataSize,
+					End:   (rg.ImageOffset + rg.Length + iso.UserDataSize - 1) / iso.UserDataSize,
+				})
 			}
 		}
 		diagnostics("HFS " + entry.Path)
 
+		entry.setSectors(sectors)
 		if vr != nil {
-			entry.mark(entry.StartLBA, entry.EndLBA, vr)
+			entry.mark(vr)
 		}
 		if entry.Affected() {
 			res.AffectedFiles++
@@ -365,6 +386,11 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 // verify result.
 func DeepVerifyFiles(src *Source, tracks []CueTrack, fsr *FSResult) {
 	sectorSize, err := BinSectorSize(tracks)
+	if err != nil {
+		fsr.addIssue("%s", err)
+		return
+	}
+	bounds, err := trackBounds(tracks, src.Size)
 	if err != nil {
 		fsr.addIssue("%s", err)
 		return
@@ -384,19 +410,19 @@ func DeepVerifyFiles(src *Source, tracks []CueTrack, fsr *FSResult) {
 		fe := &fsr.Files[i]
 		fe.BadSectors = fe.BadSectors[:0]
 		// What lies past the end of the BIN is in MissingSectors already.
-		for lba := fe.StartLBA; lba < min(fe.EndLBA, src.Size/int64(sectorSize)); lba++ {
-			if _, err := ra.ReadAt(buf, lba*int64(sectorSize)); err != nil {
-				fe.BadSectors = append(fe.BadSectors, lba)
-				if !errors.Is(err, ddrescue.ErrNotRecovered) {
-					ioErrs++
-					if firstIOErr == nil {
-						firstIOErr = err
+		for _, r := range fe.Sectors {
+			for lba := r.Start; lba < min(r.End, src.Size/int64(sectorSize)); lba++ {
+				if _, err := ra.ReadAt(buf, lba*int64(sectorSize)); err != nil {
+					fe.BadSectors = append(fe.BadSectors, lba)
+					if !errors.Is(err, ddrescue.ErrNotRecovered) {
+						ioErrs++
+						if firstIOErr == nil {
+							firstIOErr = err
+						}
 					}
+					continue
 				}
-			} else if sectorSize == iso.RawSectorSize && buf[15] == 1 {
-				// Byte 15 is the sector's own mode, so this is a raw MODE1
-				// sector and carries an EDC to check.
-				if !mode1EDCMatches(buf) {
+				if _, edc := checkSector(buf, modeAt(tracks, bounds, lba)); edc == edcBad {
 					fe.BadSectors = append(fe.BadSectors, lba)
 				}
 			}
@@ -409,4 +435,14 @@ func DeepVerifyFiles(src *Source, tracks []CueTrack, fsr *FSResult) {
 		fsr.addIssue("%d file sector(s) failed to read for reasons the rescue map does not account for, first: %s",
 			ioErrs, firstIOErr)
 	}
+}
+
+// modeAt returns the mode of the track holding a sector, or "" when none does.
+func modeAt(tracks []CueTrack, bounds [][2]int64, lba int64) string {
+	for i, b := range bounds {
+		if lba >= b[0] && lba < b[1] {
+			return tracks[i].Mode
+		}
+	}
+	return ""
 }

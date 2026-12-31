@@ -36,10 +36,11 @@ type fullTOCDescriptor struct {
 // isData reports whether the descriptor's control field marks a data track.
 func (d fullTOCDescriptor) isData() bool { return d.ctrl&0x04 != 0 }
 
-// carriesPosition reports whether the address fields hold an MSF position. ADR
-// 2 and 3 put the media catalog number and ISRC there instead, so reading them
-// as an address yields a position somewhere else on the disc entirely.
-func (d fullTOCDescriptor) carriesPosition() bool { return d.adr != 2 && d.adr != 3 }
+// carriesPosition reports whether the address fields hold a track or index
+// position, which only ADR 1 does. ADR 2 and 3 put the media catalog number and
+// ISRC there, and ADR 5, on recordable discs, skip intervals and the start of
+// the next writable area under the same point numbers tracks use.
+func (d fullTOCDescriptor) carriesPosition() bool { return d.adr == 1 }
 
 // parseFullTOC decodes the descriptors in a Full TOC response. Everything it
 // reads is drive-supplied, so the declared data length is clamped to the buffer
@@ -111,6 +112,17 @@ func fullTOCEntries(descs []fullTOCDescriptor) map[uint8]fullTOCEntry {
 	return entries
 }
 
+// leadOuts collects where each session's lead-out starts.
+func leadOuts(descs []fullTOCDescriptor) map[uint8]int64 {
+	out := make(map[uint8]int64)
+	for _, d := range descs {
+		if d.carriesPosition() && d.tno == 0 && d.point == 0xA2 {
+			out[d.session] = d.lba
+		}
+	}
+	return out
+}
+
 // tocFromFullTOC assembles a complete TOC from Full TOC descriptors alone, for
 // platforms whose only TOC call returns this format.
 //
@@ -118,15 +130,15 @@ func fullTOCEntries(descs []fullTOCDescriptor) map[uint8]fullTOCEntry {
 // any order, and TrackAt, NextTrackAfter and InPregap all assume the slice is
 // ascending; out of order, a lookup returns the wrong track.
 func tocFromFullTOC(descs []fullTOCDescriptor) TOC {
-	var toc TOC
+	toc := TOC{LeadOuts: leadOuts(descs)}
+	for _, l := range toc.LeadOuts {
+		toc.LeadOutLBA = max(toc.LeadOutLBA, l)
+	}
 	for _, d := range descs {
 		if !d.carriesPosition() || d.tno != 0 {
 			continue
 		}
-		switch {
-		case d.point == 0xA2:
-			toc.LeadOutLBA = d.lba
-		case d.point >= 1 && d.point <= maxTrackNumber:
+		if d.point >= 1 && d.point <= maxTrackNumber {
 			trackType := TrackTypeAudio
 			if d.isData() {
 				trackType = TrackTypeData
