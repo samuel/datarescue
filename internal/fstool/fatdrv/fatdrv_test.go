@@ -11,6 +11,7 @@ import (
 
 	"samuelks.com/datarescue/internal/fstool"
 	"samuelks.com/datarescue/internal/testfat"
+	"samuelks.com/datarescue/internal/testfixture"
 )
 
 const (
@@ -285,4 +286,25 @@ func sortedKeys(m map[string]fstool.Entry) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// FAT32 has its label, serial number and type further into the boot sector.
+func TestInfoReadsTheFAT32Fields(t *testing.T) {
+	data := testfixture.Bytes(t, "../../../fat/testdata/fatcat/hello-world.img.gz")
+	copy(data[0x43:], []byte{0x78, 0x56, 0x34, 0x12})
+	copy(data[0x47:], "RESCUED    ")
+	path := filepath.Join(t.TempDir(), "fat32.img")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, v := open(t, path)
+	var b strings.Builder
+	if err := v.Info(&b); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Volume Label:     RESCUED\n", "System ID:        FAT32\n", "Serial Number:    1234-5678\n"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("info lacks %q:\n%s", want, b.String())
+		}
+	}
 }

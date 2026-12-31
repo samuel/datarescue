@@ -423,7 +423,7 @@ operator looking for the wrong problem.
 A FAT volume carries two copies of the allocation table, and on a damaged one
 they rarely agree. `-fat-policy strict` cross-checks them and refuses a chain
 they genuinely disagree about past the point where they part; `copy0` and `copy1` always use the first or
-second copy, and `best-effort` merges them, taking the non-free side per
+second copy on the disk, and fail if it could not be read, and `best-effort` merges them, taking the non-free side per
 cluster. Each copy is read sector by sector, so a bad sector costs the entries
 it holds rather than the copy, and a chain reaching one of those entries is reported unknown rather
 than silently ended: they decode as zero, which is indistinguishable from
@@ -433,6 +433,10 @@ A file whose chain breaks keeps the clusters before the break. `extract` writes
 it at its recorded length with the rest zeroed and a `<name>.map` beside it, and
 `cat` stops there. A directory whose chain breaks still lists the entries in the
 clusters that are known.
+
+A floppy from before DOS 4.0 has no signature in its boot sector to say it is
+FAT. It is opened when every field holds a value DOS wrote and the table begins
+as a FAT does.
 
 `orphans` lists the chains allocated in the FAT that no directory entry points to,
 which is where an unlinked file's data still is; `-v` lists the contents of any

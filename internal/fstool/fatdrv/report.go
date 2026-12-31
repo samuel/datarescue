@@ -20,9 +20,11 @@ func (v *volume) Info(w io.Writer) error {
 
 	p("Type:             %s", f.Type)
 	p("OEM Name:         %s", strings.TrimSpace(string(f.BootSector.OEMName[:])))
-	p("Volume Label:     %s", strings.TrimSpace(string(bpb.NoNameVolumeLabel[:])))
-	p("System ID:        %s", strings.TrimSpace(string(bpb.SystemID[:])))
-	p("Serial Number:    %s", formatSerial(bpb.VolumeSerialNumber))
+	if id := f.VolumeID; id != nil {
+		p("Volume Label:     %s", id.Label)
+		p("System ID:        %s", id.SystemID)
+		p("Serial Number:    %s", formatSerial(id.Serial))
+	}
 	p("Boot Offset:      %d bytes", f.BootSectorOffset)
 	p("")
 	p("Sector Size:      %d bytes", f.SectorSize)
@@ -158,8 +160,8 @@ func (v *volume) verifyTableCopies(rep *fstool.Report, verbose bool) {
 			if c.Mergeable {
 				tag = "mergeable"
 			}
-			rep.Warnf("FAT cluster %d: table[0]=%08X table[1]=%08X [%s]",
-				c.Cluster, c.Table0, c.Table1, tag)
+			rep.Warnf("FAT cluster %d: table[%d]=%08X table[%d]=%08X [%s]",
+				c.Cluster, f.TableCopies[0], c.Table0, f.TableCopies[1], c.Table1, tag)
 		}
 	}
 	if mergeable > 0 {

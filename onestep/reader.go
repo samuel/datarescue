@@ -110,7 +110,7 @@ func (r *Reader) Read(p []byte) (int, error) {
 		if remain <= 0 {
 			r.finishTail()
 			if r.file.cut {
-				r.err = errors.New("onestep: the file's size and its last chunk are both lost, so it may be longer")
+				r.err = errors.New("onestep: the file's size is lost and its chunks do not show where it ends, so it may be longer")
 				return total, r.err
 			}
 			break

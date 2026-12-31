@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
 	"path"
 	"time"
 )
@@ -85,14 +86,18 @@ func (h Header) entries() []entry {
 	return out
 }
 
-// macDate renders a time as AppleDouble's signed seconds from 2000. A zero time
-// is written as zero, which the format defines as "unknown".
+// unknownDate is the format's value for a date that was not recorded. Zero is
+// the start of 2000.
+const unknownDate uint32 = 0x80000000
+
+// macDate renders a time as AppleDouble's signed seconds from 2000. The format
+// reaches from 1931 to 2068, and a date outside that becomes the nearest one.
 func macDate(t time.Time) uint32 {
 	if t.IsZero() {
-		return 0
+		return unknownDate
 	}
-	//nolint:gosec // the conversion is the format's own signed-seconds encoding
-	return uint32(int32(t.Unix() - unixAt2000))
+	//nolint:gosec // clamped to int32, and signed seconds are the format's own encoding
+	return uint32(int32(min(max(t.Unix()-unixAt2000, math.MinInt32+1), math.MaxInt32)))
 }
 
 // Bytes encodes the header.

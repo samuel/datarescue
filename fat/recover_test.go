@@ -3,6 +3,7 @@ package fat_test
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -367,5 +368,67 @@ func TestFindOrphansCoversTheSummary(t *testing.T) {
 		if n != o.Size || (err != nil) != (o.Cut != nil) {
 			t.Errorf("orphan %d: read %d of %d bytes, %v", o.StartCluster, n, o.Size, err)
 		}
+	}
+}
+
+// A copy named by the policy is that copy on the disk, whichever were read.
+func TestChainPolicyNamesTheCopyOnDisk(t *testing.T) {
+	t.Parallel()
+	im := testfat.Build(testfat.Options{Files: []testfat.File{{Name: "A.BIN", Size: 3 * testfat.ClusterSize}}})
+	sound := mustOpen(t, im.Data)
+	var first []int64
+	for s := range int64(sound.FATTableSize / testfat.SectorSize) {
+		first = append(first, sound.FATTableOffsets[0]/testfat.SectorSize+s)
+	}
+	fs := losing(t, im.Data, first...)
+	if !slices.Equal(fs.TableCopies, []int{1}) {
+		t.Fatalf("copies read = %v; want only 1", fs.TableCopies)
+	}
+	cluster := uint32(im.Find("A.BIN").Cluster)
+	fs.ChainPolicy = fat.ChainPolicyCopy1
+	if _, err := fs.OpenClusterChain(cluster, 10); err != nil {
+		t.Errorf("copy1: %v", err)
+	}
+	fs.ChainPolicy = fat.ChainPolicyCopy0
+	if _, err := fs.OpenClusterChain(cluster, 10); err == nil || !strings.Contains(err.Error(), "copy 0") {
+		t.Errorf("copy0 = %v; want it reported as not read", err)
+	}
+}
+
+// DOS before 4.0 wrote no extended boot signature.
+func TestBootSectorWithoutASignature(t *testing.T) {
+	t.Parallel()
+	im := testfat.Build(testfat.Options{Files: []testfat.File{{Name: "A.BIN", Size: 40}}})
+	old := func(change func(data []byte)) []byte {
+		data := bytes.Clone(im.Data)
+		copy(data[0x24:], bytes.Repeat([]byte{0xFA}, 0x1A)) // boot code
+		if change != nil {
+			change(data)
+		}
+		return data
+	}
+	fs := mustOpen(t, old(nil))
+	if fs.VolumeID != nil {
+		t.Errorf("VolumeID = %+v from a boot sector that has none", fs.VolumeID)
+	}
+	if entries, err := fs.ReadDirectory(0, true); err != nil || len(entries) != 1 {
+		t.Errorf("root = %v, %v", entries, err)
+	}
+	fatOff := fs.FATTableOffsets[0]
+	for name, change := range map[string]func([]byte){
+		"no jump":              func(d []byte) { d[0] = 0x33 },
+		"three FATs":           func(d []byte) { d[0x10] = 3 },
+		"odd cluster size":     func(d []byte) { d[0x0D] = 3 },
+		"bad media byte":       func(d []byte) { d[0x15] = 0x12 },
+		"a table too small":    func(d []byte) { d[0x16] = 1 },
+		"no table where it is": func(d []byte) { clear(d[fatOff : fatOff+4]) },
+	} {
+		if _, err := fat.Open(bytes.NewReader(old(change)), 0); !errors.Is(err, fat.ErrNotFAT) {
+			t.Errorf("%s: %v; want ErrNotFAT", name, err)
+		}
+	}
+	// The sector with the table's first entry was lost, so nothing disproves it.
+	if fs := losing(t, old(nil), fatOff/testfat.SectorSize, fs.FATTableOffsets[1]/testfat.SectorSize); fs == nil {
+		t.Error("not opened")
 	}
 }

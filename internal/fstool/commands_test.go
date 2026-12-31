@@ -450,3 +450,48 @@ func TestPathGivenTwiceIsWrittenOnce(t *testing.T) {
 		t.Errorf("extract = %d; want %d", got, subcmd.ExitOK)
 	}
 }
+
+// A name off the medium must not reach the terminal as control codes, or break
+// the listing's columns.
+func TestListEscapesControlCharacters(t *testing.T) {
+	d := ext()
+	d.files = map[string]*fakeFile{
+		"bad\x1b[2J\tna\nme":   {data: []byte("x"), failAt: -1},
+		"link":                 {symlink: "to\x07bell", failAt: -1},
+		"di\rr":                {dir: true},
+		"di\rr/caf\u00e9 \xff": {data: []byte("x"), failAt: -1},
+	}
+	for _, lf := range []ListFlags{{}, {Long: true}, {Grouped: true}} {
+		c := openFake(t, d, "ls")
+		out := testout.CaptureStdout(t, func() { List(c, &lf) })
+		want := []string{`bad\x1b[2J\tna\nme`, `di\rr/café \xff`}
+		if lf.Long {
+			want = append(want, `link -> to\abell`)
+		}
+		if lf.Grouped {
+			want = append(want, `di\rr:`)
+		}
+		for _, w := range want {
+			if !strings.Contains(out, w) {
+				t.Errorf("%+v: listing lacks %q:\n%q", lf, w, out)
+			}
+		}
+		if strings.ContainsAny(out, "\x1b\x07\r\t") {
+			t.Errorf("%+v: control characters in the listing: %q", lf, out)
+		}
+	}
+}
+
+func TestCatRefusesSymlinksAndSpecialFiles(t *testing.T) {
+	d := ext()
+	d.files["node"] = &fakeFile{special: true, data: []byte("x"), failAt: -1}
+	d.files["alink"] = &fakeFile{symlink: "README", data: []byte("x"), failAt: -1}
+	for _, name := range []string{"node", "alink"} {
+		c := openFake(t, d, "cat", name)
+		var code int
+		out := testout.CaptureStdout(t, func() { code = Cat(c) })
+		if code != subcmd.ExitFailure || out != "" {
+			t.Errorf("cat %s = %d with %q; want it refused", name, code, out)
+		}
+	}
+}

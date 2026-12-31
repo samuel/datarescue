@@ -337,7 +337,7 @@ func (v *volume) Orphans(w io.Writer, verbose bool) (int, error) {
 				if e.Name == "." || e.Name == ".." {
 					continue
 				}
-				fmt.Fprintf(w, "      %s %10d  %s\n", formatAttrs(e), e.FileSize, e.Name) //nolint:errcheck // report output
+				fmt.Fprintf(w, "      %s %10d  %s\n", formatAttrs(e), e.FileSize, humanize.Printable(e.Name)) //nolint:errcheck // report output
 			}
 		}
 	}

@@ -144,7 +144,11 @@ func (r *Run) Selected() { r.selected++ }
 
 // Note adds a line to the report against one path.
 func (r *Run) Note(path, format string, args ...any) {
-	r.log.Printf("%s: %s", path, fmt.Sprintf(format, args...))
+	msg := fmt.Sprintf(format, args...)
+	if path != "" {
+		msg = path + ": " + msg
+	}
+	r.log.Printf("%s", msg)
 }
 
 // Damage records a finding about the medium that belongs to no single file: a

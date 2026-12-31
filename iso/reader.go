@@ -307,7 +307,9 @@ const (
 func identifiers(vd []byte, joliet bool) VolumeInfo {
 	text := func(b []byte) string {
 		if joliet {
-			return strings.TrimRight(decodeUCS2(b), " \x00")
+			// Some writers pad with spaces a byte out of step, which decode as
+			// U+2000.
+			return strings.TrimRight(decodeUCS2(b), " \x00\u2000")
 		}
 		return strings.TrimRight(string(b), " \x00")
 	}

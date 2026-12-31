@@ -77,6 +77,14 @@ type FSInfo struct {
 	NextFree  uint32
 }
 
+// VolumeID is what the extended part of the boot sector says about the volume.
+type VolumeID struct {
+	Serial [4]byte
+	// Label and SystemID are empty when only the serial number is recorded.
+	Label    string
+	SystemID string
+}
+
 type FAT struct {
 	r io.ReadSeeker
 
@@ -94,6 +102,8 @@ type FAT struct {
 	FSInfo     *FSInfo // FAT32 only; nil if not present or signatures invalid
 	BootSector *BootSector
 	Type       Type
+	// VolumeID is nil when the boot sector has none, as on a DOS 3 floppy.
+	VolumeID *VolumeID
 	// Tables holds the FAT copies that were read successfully; TableCopies gives
 	// the on-disk copy index of each, since an unreadable copy is skipped.
 	Tables      []Table
@@ -284,7 +294,9 @@ type BIOSParameterBlock struct {
 	// LargeSectors is the volume size in sectors when SmallSectors is 0.
 	LargeSectors uint32 // offset 0x20
 
-	// Extended BIOS Parameter Block
+	// Extended BIOS Parameter Block, as FAT12 and FAT16 lay it out. FAT32 has it
+	// further on, and a boot sector with no Signature has boot code here;
+	// FAT.VolumeID accounts for both.
 	// PhysicalDiskNumber is related to the BIOS physical disk number. Floppy drives are numbered
 	// starting with 0x00 for the A disk. Physical hard disks are numbered starting with 0x80. The
 	// value is typically 0x80 for hard disks, regardless of how many physical disk drives exist,
@@ -292,7 +304,8 @@ type BIOSParameterBlock struct {
 	PhysicalDiskNumber byte // offset 0x24
 	// CurrentHead is not used by the FAT file system.
 	CurrentHead byte // offset 0x25
-	// Signature must be either 0x28 or 0x29 in order to be recognized by Windows NT.
+	// Signature is 0x29, or 0x28 when only the serial number follows. DOS before
+	// 4.0 wrote neither.
 	Signature byte // offset 0x26
 	// VolumeSerialNumber is a unique number that is created when you format the volume.
 	VolumeSerialNumber [4]byte // offset 0x27
@@ -556,6 +569,18 @@ func openAt(r io.ReadSeeker, offset, bootOff int64) (*FAT, error) {
 	if bs.BIOSParameterBlock.SectorsPerCluster == 0 {
 		return nil, fmt.Errorf("%w: SectorsPerCluster is zero", ErrNotFAT)
 	}
+	var unsigned bool
+	if bs.BIOSParameterBlock.SectorsPerFAT == 0 {
+		f.VolumeID = parseVolumeID(rawBS[:], extendedSignature32)
+	} else {
+		f.VolumeID = parseVolumeID(rawBS[:], extendedSignature)
+		unsigned = f.VolumeID == nil
+	}
+	if unsigned {
+		if err := checkUnsigned(bs); err != nil {
+			return nil, err
+		}
+	}
 	if bs.BIOSParameterBlock.SectorsPerFAT == 0 {
 		// FAT32: extended BPB has SectorsPerFAT at boot sector offset 0x24 and RootClus at 0x2C.
 		fat32SPF := binary.LittleEndian.Uint32(rawBS[0x24:0x28])
@@ -606,6 +631,15 @@ func openAt(r io.ReadSeeker, offset, bootOff int64) (*FAT, error) {
 			f.Type = TypeFAT12
 		} else {
 			f.Type = TypeFAT16
+		}
+		if unsigned {
+			bits := int64(12)
+			if f.Type == TypeFAT16 {
+				bits = 16
+			}
+			if (dataClusters+2)*bits > int64(f.FATTableSize)*8 {
+				return nil, fmt.Errorf("%w: the unsigned boot sector's FAT is too small for its %d clusters", ErrNotFAT, dataClusters)
+			}
 		}
 	}
 	fatOffset := offset + int64(bs.BIOSParameterBlock.ReservedSectors)*int64(f.SectorSize)
@@ -658,6 +692,11 @@ func openAt(r io.ReadSeeker, offset, bootOff int64) (*FAT, error) {
 	}
 	if len(f.Tables) == 0 {
 		return nil, errors.New("fat: no readable FAT copy")
+	}
+	if unsigned {
+		if err := f.checkFirstEntry(); err != nil {
+			return nil, err
+		}
 	}
 	// FAT spec: low byte of Table[0] must match BPB MediaType.
 	if len(f.Tables[0].Entries) > 0 {
@@ -972,47 +1011,6 @@ func (f *FAT) ReadClusterDirect(cluster uint32) ([]byte, error) {
 		return buf[:n], &ClusterReadError{Cluster: cluster, N: n, Err: err}
 	}
 	return buf, nil
-}
-
-// ReadClusterChain reads the whole chain starting at cluster into one buffer.
-// A positive expectedSize stops the read once enough clusters to cover it have
-// been read, which bounds the allocation when a corrupt chain runs long; pass a
-// negative value for the full chain. A broken chain returns the data of the
-// clusters that are known along with the error, unless they already cover
-// expectedSize.
-func (f *FAT) ReadClusterChain(cluster uint32, expectedSize int64) ([]byte, error) {
-	clusters, chainErr := f.resolveClusterChain(cluster)
-	if chainErr != nil && len(clusters) == 0 {
-		return nil, chainErr
-	}
-	if expectedSize > 0 {
-		if need := f.clustersFor(expectedSize); need <= int64(len(clusters)) {
-			clusters = clusters[:need]
-			chainErr = nil
-		}
-	}
-	// A chain cannot hold more than the data region it lives in.
-	if err := f.checkChainFits(cluster, len(clusters)); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, f.ClusterSize*len(clusters))
-	for i, c := range clusters {
-		off, err := f.ClusterOffset(c)
-		if err != nil {
-			return buf[:i*f.ClusterSize], err
-		}
-		n, err := f.readAt(off, buf[i*f.ClusterSize:(i+1)*f.ClusterSize])
-		if err != nil {
-			// Keep the clusters already read plus the readable head of this one.
-			return buf[:i*f.ClusterSize+n], &ClusterReadError{Cluster: c, N: n, Err: err}
-		}
-	}
-	return buf, chainErr
-}
-
-// clustersFor is how many clusters size bytes take.
-func (f *FAT) clustersFor(size int64) int64 {
-	return (size + int64(f.ClusterSize) - 1) / int64(f.ClusterSize)
 }
 
 type Reader struct {
@@ -1488,26 +1486,23 @@ func inRanges(ranges []ByteRange, off int) bool {
 	return false
 }
 
-// decodeFATDateTime decodes a FAT date+time pair, returning the zero time when
-// the date is absent or has a zero month.
+// decodeFATDateTime decodes a FAT date+time pair. A date that is absent or that
+// no calendar has gives the zero time, and an impossible time of day gives
+// midnight, since the day is still what was recorded.
 func decodeFATDateTime(date, t uint16, extraSec, nanos int) time.Time {
-	month := time.Month((date >> 5) & 0xf)
-	if month == 0 {
+	year, month, day := int(date>>9)+1980, time.Month((date>>5)&0xf), int(date)&0x1f
+	// time.Date turns February 30 into March 1 or 2, so the day is compared.
+	if d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC); d.Month() != month || d.Day() != day {
 		return time.Time{}
 	}
-	return time.Date(
-		int(date>>9)+1980,
-		month,
-		int(date)&0x1f,
-		int(t>>11),
-		int(t>>5)&0x3f,
-		(int(t)&0x1f)*2+extraSec,
-		nanos,
-		time.Local)
+	hour, minute, sec := int(t>>11), int(t>>5)&0x3f, (int(t)&0x1f)*2
+	if hour > 23 || minute > 59 || sec > 59 {
+		hour, minute, sec, extraSec, nanos = 0, 0, 0, 0, 0
+	}
+	return time.Date(year, month, day, hour, minute, sec+extraSec, nanos, time.Local)
 }
 
-// decodeFATDate decodes a FAT date-only field, returning the zero time when the
-// date is absent or has a zero month.
+// decodeFATDate decodes a FAT date-only field.
 func decodeFATDate(date uint16) time.Time {
 	return decodeFATDateTime(date, 0, 0, 0)
 }
@@ -1933,12 +1928,58 @@ func readBootSector(r io.Reader) (*BootSector, [512]byte, error) {
 	if bs.EndOfSectorMarker[0] != 0x55 || bs.EndOfSectorMarker[1] != 0xaa {
 		return &bs, raw, fmt.Errorf("%w: invalid end of sector marker in boot sector", ErrNotFAT)
 	}
-	// FAT32 puts the signature at offset 0x42 rather than 0x26, so skip this
-	// check when SectorsPerFAT is 0.
-	if bs.BIOSParameterBlock.SectorsPerFAT != 0 && bs.BIOSParameterBlock.Signature != 0x28 && bs.BIOSParameterBlock.Signature != 0x29 {
-		return &bs, raw, fmt.Errorf("%w: invalid signature 0x%02x in parameter block", ErrNotFAT, bs.BIOSParameterBlock.Signature)
-	}
 	return &bs, raw, nil
+}
+
+// Offsets of the extended boot signature, which the volume ID follows.
+const (
+	extendedSignature   = 0x26
+	extendedSignature32 = 0x42
+)
+
+// parseVolumeID reads the volume ID whose signature is at off, or returns nil
+// when there is no signature.
+func parseVolumeID(raw []byte, off int) *VolumeID {
+	sig := raw[off]
+	if sig != 0x28 && sig != 0x29 {
+		return nil
+	}
+	id := &VolumeID{Serial: [4]byte(raw[off+1:])}
+	if sig == 0x29 {
+		text := func(b []byte) string { return strings.TrimRight(decodeCP437(b), " \x00") }
+		id.Label = text(raw[off+5 : off+16])
+		id.SystemID = text(raw[off+16 : off+24])
+	}
+	return id
+}
+
+// checkUnsigned looks for a parameter block in a boot sector that has no
+// extended signature to vouch for it. Boot code and other formats' headers can
+// be mistaken for one, so every field has to hold a value DOS wrote.
+func checkUnsigned(bs *BootSector) error {
+	bpb := &bs.BIOSParameterBlock
+	switch {
+	case bs.Jump[0] != 0xEB && bs.Jump[0] != 0xE9:
+	case bpb.SectorsPerCluster&(bpb.SectorsPerCluster-1) != 0:
+	case bpb.NumberOfFATs > 2:
+	case bpb.RootEntries == 0:
+	case bpb.MediaType != 0xF0 && bpb.MediaType < 0xF8:
+	default:
+		return nil
+	}
+	return fmt.Errorf("%w: signature 0x%02x in parameter block, and its fields are not a DOS disk's", ErrNotFAT, bpb.Signature)
+}
+
+// checkFirstEntry requires the table to begin with the media byte, which every
+// FAT does. A first entry that no copy could supply proves nothing.
+func (f *FAT) checkFirstEntry() error {
+	want := TableEntry(0xFFFFFF00) | TableEntry(f.BootSector.BIOSParameterBlock.MediaType)
+	for _, t := range f.Tables {
+		if t.Len() > 0 && t.Readable(0) && t.Entries[0] != want {
+			return fmt.Errorf("%w: no FAT where the unsigned boot sector puts it", ErrNotFAT)
+		}
+	}
+	return nil
 }
 
 // readFSInfo reads and validates the FAT32 FS Information Sector.

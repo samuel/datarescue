@@ -143,12 +143,9 @@ func (f *FAT) resolveClusterChain(cluster uint32) ([]uint32, error) {
 func (f *FAT) chainByPolicy(cluster uint32) ([]uint32, TableEntry, error) {
 	switch f.ChainPolicy {
 	case ChainPolicyCopy0:
-		return f.Tables[0].Cluster(cluster)
+		return f.copyChain(0, cluster)
 	case ChainPolicyCopy1:
-		if len(f.Tables) < 2 {
-			return nil, 0, errors.New("fat: FAT copy 1 was not loaded")
-		}
-		return f.Tables[1].Cluster(cluster)
+		return f.copyChain(1, cluster)
 	case ChainPolicyBestEffort:
 		t, err := f.MergedTable()
 		if err != nil {
@@ -158,6 +155,15 @@ func (f *FAT) chainByPolicy(cluster uint32) ([]uint32, TableEntry, error) {
 	default:
 		return f.strictChain(cluster)
 	}
+}
+
+// copyChain follows the chain through one copy, numbered as it is on the disk.
+func (f *FAT) copyChain(n int, cluster uint32) ([]uint32, TableEntry, error) {
+	i := slices.Index(f.TableCopies, n)
+	if i < 0 {
+		return nil, 0, fmt.Errorf("fat: FAT copy %d was not read", n)
+	}
+	return f.Tables[i].Cluster(cluster)
 }
 
 // strictChain follows the chain through both copies at once and requires them
@@ -178,7 +184,7 @@ func (f *FAT) strictChain(cluster uint32) ([]uint32, TableEntry, error) {
 		if !noted {
 			noted = true
 			f.diag(DiagChainCopyFallback, "fat: chain starting at %d: at cluster %d table %d %s, using table %d",
-				cluster, c, 1-copyIndex, why, copyIndex)
+				cluster, c, f.TableCopies[1-copyIndex], why, f.TableCopies[copyIndex])
 		}
 		return t[copyIndex].Entries[c]
 	}

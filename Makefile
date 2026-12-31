@@ -32,13 +32,15 @@ cover:
 	$(GO) tool cover -func=coverage.out | tail -1
 
 ## fuzz runs every fuzz target briefly. FUZZTIME overrides the budget.
+# Shrinking an interesting input takes up to a minute by default, which for a
+# whole image is the entire budget, so it gets a few tries instead.
 FUZZTIME ?= 30s
 .PHONY: fuzz
 fuzz:
 	@for pkg in ./extfs ./fat ./mbr ./apm ./img86f ./ddrescue ./hfs ./iso ./cdrom ./cuebin ./onestep ./qic ./internal/dbf; do \
 		for fz in $$($(GO) test $$pkg -list 'Fuzz.*' | grep '^Fuzz'); do \
 			echo "fuzzing $$pkg $$fz"; \
-			$(GO) test $$pkg -run "^$$fz$$" -fuzz "^$$fz$$" -fuzztime=$(FUZZTIME) || exit 1; \
+			$(GO) test $$pkg -run "^$$fz$$" -fuzz "^$$fz$$" -fuzztime=$(FUZZTIME) -fuzzminimizetime=10x || exit 1; \
 		done; \
 	done
 

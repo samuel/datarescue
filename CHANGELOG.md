@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   export` writes a Form 1 track as an ordinary ISO. Form 2 files, as on a Video
   CD, are extracted in full.
 - `fstool` opens an image of 2336-byte sectors.
+- `fstool` opens FAT floppies from before DOS 4.0, whose boot sector has no
+  extended signature.
+- `fstool ls -l` shows the targets of ext2/ext3 symlinks.
 - `disctool rip` stops cleanly on an interrupt, writing the map and cue sheet
   for the sectors it read.
 
@@ -64,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   track's in-file pregap out of its ISO.
 - `iso.OpenReaderWithSectorSize` accepts 2336. `iso.Geometries` replaces
   `iso.DataOffset` and `iso.ReadUserData`, and `iso.Extent` has `Form2`.
+- `fstool cat` refuses symlinks, devices, pipes and sockets, and exits 3.
+- `fstool ls` and `orphans` escape control characters in names.
+- `-fat-policy copy0` and `copy1` name the copy on the disk, and fail when that
+  copy could not be read.
+- `fat.FAT.ReadClusterChain` is removed; use `OpenClusterChain`. `fat.FAT` has
+  `VolumeID`, and `extfs.FS` has `ReadLink`.
 - `extfs.FS.Diagnostics` returns `[]extfs.Diagnostic`.
 - FAT short names are decoded as code page 437.
 - `fat.Table.Cluster`, `fat.FAT.OpenClusterChain` and `fat.FAT.ChainExtents`
@@ -72,6 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 86F: a sector with a CRC error could be returned as good data.
+- `fstool info` read a FAT32 volume's label, serial number and system ID from the
+  wrong place.
+- FAT: an impossible date was turned into a different one.
+- ext2/ext3: a directory loop was skipped without a word, one through the root
+  was listed twice, and a volume larger than its image was not reported.
+- ext2/ext3: a corrupt directory size in a volume with a corrupt block count could
+  keep a walk busy for minutes.
+- ISO 9660: a Joliet name lost everything after a semicolon, and identifiers could
+  keep their padding.
+- AppleDouble: an unknown date was written as 2000-01-01, and one before 1931 as a
+  date in the future.
 - 86F: sectors not aligned to the image's bytes, or lying across the index hole,
   were not found; a bad copy of a sector could hide a good one; and a track
   shorter than the nominal length was an error.
@@ -82,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero-filled for a sign of a stale map.
 - 1-Step: a lost or damaged catalog row moved the rest of its file. It now leaves
   a recorded hole, and unreadable numbers in the catalog are reported.
+- 1-Step: a file whose size and chunk rows were all unusable came back as a whole,
+  empty file.
 - QIC: scanning past an unreadable segment lost files after it and merged others,
   and `-volume` returned the first volume's data.
 - ext2/ext3 and HFS: a block or extent past the end of the volume returned the

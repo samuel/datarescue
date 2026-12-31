@@ -85,6 +85,9 @@ func (fs *FS) load(sb *Superblock) error {
 
 	fs.sb = sb
 	fs.blkSize = 1024 << sb.LogBlockSize
+	if missing := int64(sb.BlocksCount)*int64(fs.blkSize) - (fs.size - fs.off); fs.size > 0 && missing > 0 {
+		fs.diag("the volume is larger than the image, which is missing its last %d bytes", missing)
+	}
 
 	if err := fs.readGroupDescriptors(); err != nil {
 		return fmt.Errorf("extfs: read block group descriptors: %w", err)

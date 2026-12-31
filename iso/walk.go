@@ -416,8 +416,9 @@ func (r *Reader) decodeName(rec []byte, nameLen int, joliet bool) string {
 	var name string
 	if joliet {
 		name = decodeUCS2(raw)
-		// Strip Joliet version suffix: 0x00 0x3B followed by two ASCII digits.
-		if i := strings.LastIndex(name, ";"); i >= 0 {
+		// A semicolon is an ordinary character in a Joliet name unless a version
+		// number follows it.
+		if i := strings.LastIndex(name, ";"); i >= 0 && isDigits(name[i+1:]) {
 			name = name[:i]
 		}
 	} else {
@@ -430,4 +431,9 @@ func (r *Reader) decodeName(rec []byte, nameLen int, joliet bool) string {
 		name = strings.TrimSuffix(name, ".")
 	}
 	return name
+}
+
+// isDigits reports whether s is one or more ASCII digits.
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }

@@ -322,9 +322,12 @@ func TestFatcatInfiniteFile(t *testing.T) {
 	fs := openFAT(t, fatcatInfiniteFile)
 
 	// BIGMAMMA starts at cluster 35 and its chain loops back on itself.
-	_, err := fs.ReadClusterChain(35, -1)
-	if err == nil {
-		t.Error("ReadClusterChain on looping chain returned nil error; want loop error")
+	r, err := fs.OpenClusterChain(35, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(io.Discard, r); err == nil {
+		t.Fatal("a looping chain read to a clean end; want loop error")
 	}
 	if !strings.Contains(err.Error(), "loop") {
 		t.Errorf("error = %q; want it to mention loop", err.Error())

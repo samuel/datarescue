@@ -68,11 +68,26 @@ func TestHeaderCarriesTheFinderInfoAndDates(t *testing.T) {
 	if want := int32(h.Created.Unix() - unixAt2000); created != want { //nolint:gosec // the format's own encoding
 		t.Errorf("created = %d; want %d", created, want)
 	}
-	// A time that was never recorded is written as zero, which the format
-	// defines as "unknown", rather than as the year 2000.
+	// Zero would be the start of 2000; the format has its own value for unknown.
 	backup := binary.BigEndian.Uint32(b[dates[0]+8 : dates[0]+12])
-	if backup != 0 {
-		t.Errorf("an unrecorded backup date encoded as %d; want 0", backup)
+	if backup != 0x80000000 {
+		t.Errorf("an unrecorded backup date encoded as %#x; want 0x80000000", backup)
+	}
+}
+
+// HFS dates start in 1904, before the earliest AppleDouble can store.
+func TestDatesOutOfRangeAreClamped(t *testing.T) {
+	for _, tc := range []struct {
+		t    time.Time
+		want uint32
+	}{
+		{time.Date(1904, 1, 2, 0, 0, 0, 0, time.UTC), 0x80000001},
+		{time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), 0},
+		{time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), 0x7FFFFFFF},
+	} {
+		if got := macDate(tc.t); got != tc.want {
+			t.Errorf("macDate(%v) = %#x; want %#x", tc.t, got, tc.want)
+		}
 	}
 }
 

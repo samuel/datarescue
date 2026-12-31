@@ -14,6 +14,8 @@ import (
 // agree on supplies a sequence number that would not read and exposes one that
 // is wrong.
 func (a *Archive) orderChunks(f *File, rows []Chunk) []Chunk {
+	// Until chunks supply a lost size, nothing says how long the file is.
+	f.cut = f.sizeLost
 	if len(rows) == 0 {
 		return nil
 	}

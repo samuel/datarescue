@@ -145,13 +145,13 @@ type File struct {
 // Recoverable reports whether every one of the file's chunks is on a disk that
 // was supplied.
 func (f *File) Recoverable() bool {
+	if f.cut {
+		return false
+	}
 	if len(f.Chunks) == 0 {
 		// A file with no chunks has nothing to read, which is correct only
 		// when the file is empty.
 		return f.Size == 0
-	}
-	if f.cut {
-		return false
 	}
 	for _, c := range f.Chunks {
 		if c.diskIdx < 0 && !c.Empty() {

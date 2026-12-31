@@ -53,8 +53,12 @@ func (fs *FS) ReadDir(dirIno *Inode, includeDeleted bool) ([]*DirEntry, error) {
 	bs := int64(fs.blkSize)
 	size := dirIno.Size
 	var lost DirReadError
-	if most := int64(fs.sb.BlocksCount) * bs; size > most {
-		lost.add(size-most, fmt.Errorf("the directory's size of %d bytes is more than the volume holds", size))
+	most, holder := int64(fs.sb.BlocksCount)*bs, "volume"
+	if held := fs.size - fs.off; fs.size > 0 && held < most {
+		most, holder = held, "image"
+	}
+	if size > most {
+		lost.add(size-most, fmt.Errorf("the directory's size of %d bytes is more than the %s holds", size, holder))
 		size = most
 	}
 
@@ -205,7 +209,7 @@ func (fs *FS) Walk(fn WalkFunc) ([]WalkIssue, error) {
 	if err != nil {
 		return []WalkIssue{{Path: "/", Err: fmt.Errorf("extfs: read root inode: %w", err)}}, nil
 	}
-	w := &walker{fs: fs, fn: fn, visited: make(map[uint32]struct{})}
+	w := &walker{fs: fs, fn: fn, visited: map[uint32]struct{}{RootInodeNum: {}}}
 	stopErr := w.walk("", rootIno)
 	return w.issues, stopErr
 }
@@ -228,7 +232,7 @@ func (w WalkIssue) String() string {
 type walker struct {
 	fs      *FS
 	fn      WalkFunc
-	visited map[uint32]struct{}
+	visited map[uint32]struct{} // directories, by inode number
 	issues  []WalkIssue
 }
 
@@ -277,7 +281,11 @@ func (w *walker) walk(path string, dirIno *Inode) error {
 		}
 		if ino.IsDir() {
 			if _, seen := w.visited[e.Inode]; seen {
-				continue // directory loop guard
+				w.issues = append(w.issues, WalkIssue{
+					Path: entryPath,
+					Err:  fmt.Errorf("extfs: directory inode %d is also listed elsewhere, so this entry is a loop or a duplicate", e.Inode),
+				})
+				continue
 			}
 			w.visited[e.Inode] = struct{}{}
 			if err := w.walk(entryPath, ino); err != nil {

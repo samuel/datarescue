@@ -268,13 +268,13 @@ func TestSingleFATTable(t *testing.T) {
 		t.Fatalf("len(Tables) = %d; want 1", len(fs.Tables))
 	}
 
-	// ReadClusterChain must not panic when only one FAT table is present.
+	// Resolving a chain must not panic when only one FAT table is present.
 	defer func() {
 		if r := recover(); r != nil {
-			t.Errorf("ReadClusterChain panicked with a single FAT table: %v", r)
+			t.Errorf("OpenClusterChain panicked with a single FAT table: %v", r)
 		}
 	}()
-	_, _ = fs.ReadClusterChain(2, -1)
+	_, _ = fs.OpenClusterChain(2, -1)
 }
 
 // TestOpenEmptyPath verifies that Open returns an error for empty and root-only paths.

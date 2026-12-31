@@ -2,11 +2,16 @@ package extdrv
 
 import (
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"samuelks.com/datarescue/internal/fstool"
+	"samuelks.com/datarescue/internal/subcmd"
+	"samuelks.com/datarescue/internal/testext"
 	"samuelks.com/datarescue/internal/testfixture"
+	"samuelks.com/datarescue/internal/testout"
 )
 
 const fixture = "../../../extfs/testdata/disk.img.gz"
@@ -127,4 +132,59 @@ func keys(m map[string]fstool.Entry) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func openSynthetic(t *testing.T, data []byte, cmd string, args ...string) *fstool.Context {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ext.img")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv, im, hint, err := fstool.Detect(path, &fstool.CommonFlags{Offset: -1}, []fstool.Driver{New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { im.Close() }) //nolint:errcheck // test cleanup
+	vol, err := drv.Open(im, hint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fstool.Context{Driver: drv, Volume: vol, Image: im, Path: path, Args: args, Tool: "fstool", Command: cmd}
+}
+
+func TestLongListingShowsSymlinkTargets(t *testing.T) {
+	c := openSynthetic(t, testext.Build(), "ls")
+	var code int
+	out := testout.CaptureStdout(t, func() { code = fstool.List(c, &fstool.ListFlags{Long: true}) })
+	for _, want := range []string{"fast -> " + testext.FastTarget + "\n", "slow -> " + testext.SlowTarget + "\n", "crw-r--r--"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("listing lacks %q:\n%s", want, out)
+		}
+	}
+	if code != subcmd.ExitOK {
+		t.Errorf("exit = %d", code)
+	}
+}
+
+// A target that cannot be read is damage, and the link is still a link.
+func TestUnreadableSymlinkTarget(t *testing.T) {
+	data := testext.Build()
+	copy(data[testext.InodeOffset(testext.SlowInode)+40:], []byte{0xFF, 0xFF, 0xFF, 0})
+	c := openSynthetic(t, data, "ls")
+	var code int
+	out := testout.CaptureStdout(t, func() { code = fstool.List(c, &fstool.ListFlags{Long: true}) })
+	if !strings.Contains(out, "slow -> ?") || code != subcmd.ExitDegraded {
+		t.Errorf("exit %d, listing:\n%s", code, out)
+	}
+}
+
+func TestCatRefusesWhatHasNoData(t *testing.T) {
+	for _, name := range []string{"fast", "slow", "null"} {
+		c := openSynthetic(t, testext.Build(), "cat", name)
+		var code int
+		out := testout.CaptureStdout(t, func() { code = fstool.Cat(c) })
+		if code != subcmd.ExitFailure || out != "" {
+			t.Errorf("cat %s = %d with %q; want it refused", name, code, out)
+		}
+	}
 }

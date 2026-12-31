@@ -96,7 +96,7 @@ func List(c *Context, lf *ListFlags) int {
 				if dir == "." {
 					fmt.Println("/:")
 				} else {
-					fmt.Printf("%s:\n", dir)
+					fmt.Printf("%s:\n", humanize.Printable(dir))
 				}
 				group = dir
 			}
@@ -169,7 +169,7 @@ func plural(n int, one, many string) string {
 // whether the column is printed, rather than kind being non-empty: a folder
 // records no kind and would otherwise end the column for every row after it.
 func printEntry(w *tabwriter.Writer, e Entry, long bool, lost int64, typed bool, kind FileKind) {
-	name := e.Path
+	name := humanize.Printable(e.Path)
 	if e.Dir {
 		name += "/"
 	}
@@ -193,11 +193,11 @@ func printEntry(w *tabwriter.Writer, e Entry, long bool, lost int64, typed bool,
 		date = e.ModTime.Format(time.DateTime)
 	}
 	if e.Symlink != "" {
-		name += " -> " + e.Symlink
+		name += " -> " + humanize.Printable(e.Symlink)
 	}
 	cells := []string{e.Mode, fmt.Sprintf("%10s", size), date}
 	if typed {
-		cells = append(cells, kind.Code)
+		cells = append(cells, humanize.Printable(kind.Code))
 	}
 	// The name is last so no row grows trailing whitespace: tabwriter pads every
 	// cell but the one after the final tab.
@@ -225,6 +225,14 @@ func Cat(c *Context) int {
 	}
 	if e.Dir {
 		c.Errorf("%s is a directory", e.Path)
+		return subcmd.ExitFailure
+	}
+	if e.Symlink != "" {
+		c.Errorf("%s is a symlink to %s", e.Path, humanize.Printable(e.Symlink))
+		return subcmd.ExitFailure
+	}
+	if e.Special {
+		c.Errorf("%s is a device, pipe or socket, which has no data", e.Path)
 		return subcmd.ExitFailure
 	}
 	r, err := c.Volume.Open(e)

@@ -94,10 +94,11 @@ type key struct {
 }
 
 func (v *volume) Walk(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error) {
+	var diags []fstool.Diagnostic
 	issues, err := v.fs.Walk(func(path string, _ *extfs.DirEntry, ino *extfs.Inode) error {
-		return fn(entryFor(path, ino))
+		return fn(v.entryFor(path, ino, &diags))
 	})
-	return walkDiagnostics(issues), err
+	return append(walkDiagnostics(issues), diags...), err
 }
 
 func walkDiagnostics(issues []extfs.WalkIssue) []fstool.Diagnostic {
@@ -112,10 +113,11 @@ func walkDiagnostics(issues []extfs.WalkIssue) []fstool.Diagnostic {
 
 // WalkOrphans yields the inodes no directory names.
 func (v *volume) WalkOrphans(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error) {
+	var diags []fstool.Diagnostic
 	issues, err := v.fs.WalkOrphans(v.d.unallocated, func(path string, _ *extfs.DirEntry, ino *extfs.Inode) error {
-		return fn(entryFor(path, ino))
+		return fn(v.entryFor(path, ino, &diags))
 	})
-	return walkDiagnostics(issues), err
+	return append(walkDiagnostics(issues), diags...), err
 }
 
 // Orphans lists them.
@@ -128,7 +130,7 @@ func (v *volume) Orphans(w io.Writer, _ bool) (int, error) {
 			note = "  (deleted)"
 		}
 		_, err := fmt.Fprintf(w, "%s %12d  %s  %s%s\n",
-			e.Mode, e.Size, e.ModTime.Format(time.DateTime), e.Path, note)
+			e.Mode, e.Size, e.ModTime.Format(time.DateTime), humanize.Printable(e.Path), note)
 		return err
 	})
 	if err != nil {
@@ -143,7 +145,9 @@ func (v *volume) Orphans(w io.Writer, _ bool) (int, error) {
 	return found + len(diags), nil
 }
 
-func entryFor(path string, ino *extfs.Inode) fstool.Entry {
+// entryFor converts an inode. A symlink whose target will not read adds to
+// diags.
+func (v *volume) entryFor(path string, ino *extfs.Inode, diags *[]fstool.Diagnostic) fstool.Entry {
 	e := fstool.Entry{
 		Path:    strings.TrimPrefix(path, "/"),
 		Dir:     ino.IsDir(),
@@ -156,10 +160,12 @@ func entryFor(path string, ino *extfs.Inode) fstool.Entry {
 	case ino.IsDir():
 		e.Size = 0
 	case ino.IsSymlink():
-		// Reported but never recreated, so an image cannot place a link the
-		// operator did not choose. The target is not resolved here, since that
-		// would read the medium, which the listing has not asked for.
-		e.Symlink = "…"
+		target, err := v.fs.ReadLink(ino)
+		if err != nil {
+			target = "?" // an empty one would make the entry a file
+			*diags = append(*diags, fstool.Diagnostic{Path: e.Path, Kind: "symlink", Damage: true, Text: err.Error()})
+		}
+		e.Symlink = target
 	case !ino.IsRegular():
 		e.Special = true
 	}
@@ -247,7 +253,7 @@ func modeString(ino *extfs.Inode) string {
 	case ino.IsSymlink():
 		b.WriteByte('l')
 	default:
-		b.WriteByte('-')
+		b.WriteByte(specialType(ino.Mode))
 	}
 	for i := 8; i >= 0; i-- {
 		if ino.Mode&(1<<i) != 0 {
@@ -257,4 +263,20 @@ func modeString(ino *extfs.Inode) string {
 		}
 	}
 	return b.String()
+}
+
+// specialType is the type character of an inode that is neither a directory nor
+// a symlink.
+func specialType(mode uint16) byte {
+	switch mode & extfs.ModeIFMT {
+	case extfs.ModeIFCHR:
+		return 'c'
+	case extfs.ModeIFBLK:
+		return 'b'
+	case extfs.ModeIFIFO:
+		return 'p'
+	case extfs.ModeIFSOCK:
+		return 's'
+	}
+	return '-'
 }

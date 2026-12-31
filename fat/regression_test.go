@@ -222,9 +222,8 @@ func TestRegressionFAT32RootClusterZeroIsLoud(t *testing.T) {
 }
 
 // A boot sector declaring 4 GiB over a ~50 MiB image must not let a chain read
-// allocate for the whole declared region: the chain is bounded against the
-// image's actual end at Open. Both paths that read a chain into one buffer are
-// covered — ReadClusterChain and the root directory read.
+// run through the whole declared region: the volume is bounded against the image's
+// actual end at Open. Both a file and the root directory are covered.
 func TestRegressionChainLongerThanImageIsRejected(t *testing.T) {
 	t.Parallel()
 	data := decompressGZImage(t, fatcatHelloWorld)
@@ -251,9 +250,12 @@ func TestRegressionChainLongerThanImageIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs.ChainPolicy = fat.ChainPolicyCopy0
-	_, err = fs.ReadClusterChain(chainStart, -1)
-	if err == nil || !strings.Contains(err.Error(), "data region") {
-		t.Fatalf("ReadClusterChain = %v; want a data-region bound error", err)
+	r, err := fs.OpenClusterChain(chainStart, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.Copy(io.Discard, r); n != 0 || err == nil {
+		t.Fatalf("read %d bytes, %v; want an error for a cluster past the image", n, err)
 	}
 
 	// The root directory's own chain now runs off the same long chain, which

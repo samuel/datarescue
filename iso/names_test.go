@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"samuelks.com/datarescue/internal/testfixture"
+	"samuelks.com/datarescue/internal/testiso"
 
 	"samuelks.com/datarescue/ddrescue"
 )
@@ -146,5 +147,60 @@ func TestJolietSurvivesALostDescriptorBeforeIt(t *testing.T) {
 		if !r.HasJoliet() || r.FromJoliet != tc.fromJoliet || len(r.Issues()) == 0 {
 			t.Errorf("sector %d lost: Joliet %v, from Joliet %v, issues %v", tc.lost, r.HasJoliet(), r.FromJoliet, r.Issues())
 		}
+	}
+}
+
+func TestVersionSuffix(t *testing.T) {
+	r := &Reader{}
+	for name, want := range map[string]string{
+		"a.txt;1":       "a.txt",
+		"a.txt;32767":   "a.txt",
+		"one; two.txt":  "one; two.txt",
+		"x;y.txt;2":     "x;y.txt",
+		"trailing;":     "trailing;",
+		"release;1beta": "release;1beta",
+	} {
+		raw := encodeUCS2(name)
+		if got := r.decodeName(append(make([]byte, 33), raw...), len(raw), true); got != want {
+			t.Errorf("%q = %q; want %q", name, got, want)
+		}
+	}
+}
+
+// Some writers pad a Joliet identifier with spaces a byte out of step, which
+// decode as U+2000.
+func TestJolietIdentifierPadding(t *testing.T) {
+	vd := make([]byte, 2048)
+	for i := vdLabel; i < vdIdentEnd; i += 2 {
+		vd[i] = 0x20
+	}
+	copy(vd[vdLabel:], encodeUCS2("Label"))
+	if v := identifiers(vd, true); v.Label != "Label" || v.Publisher != "" {
+		t.Errorf("label %q, publisher %q; want the padding trimmed", v.Label, v.Publisher)
+	}
+}
+
+// A seek away from damage reads again; a retry at it does not.
+func TestFSSeekClearsAFailedRead(t *testing.T) {
+	sector := int64(testiso.BigLBA+1) * testiso.SectorSize
+	r, err := OpenReader(failRange{data: testiso.Build(), from: sector, to: sector + testiso.SectorSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := r.FS().Open(testiso.BigName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(f); err == nil {
+		t.Fatal("the damaged sector read")
+	}
+	if n, err := f.Read(make([]byte, 10)); n != 0 || err == nil {
+		t.Errorf("a retry at the damage = %d, %v; want the same failure", n, err)
+	}
+	if _, err := f.(io.Seeker).Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.Read(make([]byte, 10)); n != 10 || err != nil {
+		t.Errorf("read after a seek = %d, %v; want 10 bytes", n, err)
 	}
 }

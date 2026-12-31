@@ -1,8 +1,12 @@
 package extfs
 
 import (
+	"bytes"
 	"encoding/binary"
+	"io"
 	"testing"
+
+	"samuelks.com/datarescue/internal/testext"
 )
 
 // Every panic these parsers can reach is reachable from bytes alone, so the
@@ -105,5 +109,60 @@ func FuzzParseGroupDescriptor(f *testing.F) {
 	f.Add([]byte{})
 	f.Fuzz(func(_ *testing.T, data []byte) {
 		_, _ = parseGroupDescriptor(data)
+	})
+}
+
+// FuzzOpen opens a whole image and walks it, since a superblock, a descriptor
+// table and an inode that each parse can still disagree with each other.
+func FuzzOpen(f *testing.F) {
+	sound := testext.Build()
+	f.Add(sound)
+	f.Add(sound[:12*testext.BlockSize])
+	f.Add([]byte{})
+	noPrimary := bytes.Clone(sound)
+	clear(noPrimary[testext.BlockSize:][:testext.BlockSize])
+	f.Add(noPrimary)
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fs, err := Open(bytes.NewReader(data), 0)
+		if err != nil {
+			return
+		}
+		read := func(path string, _ *DirEntry, ino *Inode) error {
+			if ino.IsSymlink() {
+				if target, err := fs.ReadLink(ino); err == nil && (target == "" || len(target) > fs.BlockSize()) {
+					t.Fatalf("%s: a symlink target of %d bytes", path, len(target))
+				}
+				return nil
+			}
+			if !ino.IsRegular() {
+				return nil
+			}
+			r, err := fs.ReadInodeData(ino)
+			if err != nil {
+				return nil //nolint:nilerr // refusing a damaged inode is a valid answer
+			}
+			n, err := io.Copy(io.Discard, io.LimitReader(r, 1<<20))
+			if err == nil && n != min(ino.Size, 1<<20) {
+				t.Fatalf("%s declares %d bytes and delivered %d", path, ino.Size, n)
+			}
+			return nil
+		}
+		// Each directory is walked once, so its entries are too.
+		var entries int
+		if _, err := fs.Walk(func(path string, e *DirEntry, ino *Inode) error {
+			if entries++; entries > len(data) {
+				t.Fatal("the walk yields more entries than the image has bytes")
+			}
+			return read(path, e, ino)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// The inode count is the volume's own claim, and each one is a read.
+		if int64(len(fs.gds))*int64(fs.sb.InodesPerGroup) <= 1024 {
+			if _, err := fs.WalkOrphans(true, read); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
 }

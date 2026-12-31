@@ -117,7 +117,7 @@ type file struct {
 	ra   *FileReaderAt
 	off  int64
 	// err latches a failed read, so a caller that retries does not reissue the
-	// same failing read forever.
+	// same failing read forever. Seek clears it.
 	err error
 }
 
@@ -152,6 +152,7 @@ func (f *file) Seek(offset int64, whence int) (int64, error) {
 		return 0, errNegativeOffset
 	}
 	f.off = offset
+	f.err = nil
 	return offset, nil
 }
 
