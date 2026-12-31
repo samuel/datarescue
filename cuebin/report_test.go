@@ -84,3 +84,19 @@ func TestSoundAppleDiscHasNoIssues(t *testing.T) {
 		t.Error("half of the disc is gone and nothing is missing")
 	}
 }
+
+// The partition map starts at block 1, so losing sector 0's first block does not
+// lose the volume.
+func TestAppleDiscWithoutItsFirstBlock(t *testing.T) {
+	t.Parallel()
+	vol := testfixture.Bytes(t, filepath.Join("..", "hfs", "testdata", "disk.img.gz"))
+	img, _ := testapm.Build(testapm.Options{}, testapm.Partition{Name: "disc", Type: "Apple_HFS", Data: vol})
+	if n := len(img) % testiso.SectorSize; n != 0 {
+		img = append(img, make([]byte, testiso.SectorSize-n)...)
+	}
+	mapText := testapm.DamageRange(img, [2]int{0, 512})
+	fsr := CheckFilesystem(openSource(t, writeBin(t, img), mapText), isoTracks, nil)
+	if fsr.Type != FSHFS || len(fsr.Files) == 0 || len(fsr.Issues) == 0 {
+		t.Errorf("found %s with %d files and issues %v", fsr.Type, len(fsr.Files), fsr.Issues)
+	}
+}

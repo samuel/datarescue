@@ -102,6 +102,10 @@ type Reader struct {
 	sectorSize int // as the image stores a sector
 	dataOffset int // where that sector's user data starts
 
+	// FromJoliet is set when the primary volume descriptor is lost and the
+	// Joliet one is used in its place.
+	FromJoliet bool
+
 	// Plain ISO 9660 PVD fields
 	volume       VolumeInfo
 	totalSectors int64
@@ -154,16 +158,32 @@ var ErrPVDUnrecovered = errors.New("iso: the primary volume descriptor was never
 // OpenReader probes the sector size of an image the caller already has open,
 // such as an image read through its rescue map. The caller keeps ownership of
 // ra and closes it; the Reader owns nothing.
+//
+// When there is no primary volume descriptor at any sector size, the volume is
+// opened from its Joliet descriptor. FromJoliet reports that.
 func OpenReader(ra io.ReaderAt) (*Reader, error) {
-	var probeErr error
-	for _, ss := range SectorSizes {
+	return open(ra, SectorSizes)
+}
+
+// OpenReaderWithSectorSize is OpenReader for an image whose sector size is
+// already known.
+func OpenReaderWithSectorSize(ra io.ReaderAt, sectorSize int) (*Reader, error) {
+	if _, err := DataOffset(sectorSize); err != nil {
+		return nil, err
+	}
+	return open(ra, []int{sectorSize})
+}
+
+func open(ra io.ReaderAt, sectorSizes []int) (*Reader, error) {
+	var unrecovered error
+	for _, ss := range sectorSizes {
 		r := newReader(ra, ss)
 		pvd, err := r.ReadSector(16)
 		if err != nil {
-			// Keep the first real reason. A range the rescue never recovered
-			// means something different from a short image.
-			if probeErr == nil || errors.Is(err, ddrescue.ErrNotRecovered) {
-				probeErr = err
+			// A range the rescue never recovered means something different
+			// from a short image.
+			if unrecovered == nil && errors.Is(err, ddrescue.ErrNotRecovered) {
+				unrecovered = err
 			}
 			continue
 		}
@@ -175,33 +195,66 @@ func OpenReader(ra io.ReaderAt) (*Reader, error) {
 		}
 		return r, nil
 	}
-	if errors.Is(probeErr, ddrescue.ErrNotRecovered) {
-		return nil, fmt.Errorf("%w: %w", ErrPVDUnrecovered, probeErr)
+	result := ErrNotISO9660
+	if unrecovered != nil {
+		result = fmt.Errorf("%w: %w", ErrPVDUnrecovered, unrecovered)
 	}
-	return nil, ErrNotISO9660
+	for _, ss := range sectorSizes {
+		r := newReader(ra, ss)
+		vd := r.findJoliet()
+		if vd == nil {
+			continue
+		}
+		if err := r.checkBlockSize(vd); err != nil {
+			return nil, err
+		}
+		r.FromJoliet = true
+		r.issues = append(r.issues, "the primary volume descriptor is lost; reading the disc from its Joliet descriptor")
+		r.volumeDates(vd)
+		r.totalSectors = int64(binary.LittleEndian.Uint32(vd[80:84]))
+		r.setJoliet(vd)
+		r.detectRockRidge()
+		return r, nil
+	}
+	return nil, result
 }
 
-// OpenReaderWithSectorSize is OpenReader for an image whose sector size is
-// already known.
-func OpenReaderWithSectorSize(ra io.ReaderAt, sectorSize int) (*Reader, error) {
-	if _, err := DataOffset(sectorSize); err != nil {
-		return nil, err
-	}
-	r := newReader(ra, sectorSize)
-	pvd, err := r.ReadSector(16)
-	if err != nil {
+// findJoliet returns the Joliet descriptor of a volume whose primary one is
+// lost, or nil. Descriptors that will not read are stepped over, and the first
+// sector that reads as something else ends the search.
+func (r *Reader) findJoliet() []byte {
+	for lba := int64(17); lba < 17+maxVolumeDescriptors; lba++ {
+		vd, err := r.ReadSector(lba)
 		if errors.Is(err, ddrescue.ErrNotRecovered) {
-			return nil, fmt.Errorf("%w: %w", ErrPVDUnrecovered, err)
+			continue
 		}
-		return nil, fmt.Errorf("iso: read PVD: %w", err)
+		if err != nil || len(vd) < UserDataSize || string(vd[1:6]) != "CD001" || vd[0] == 0xFF {
+			return nil
+		}
+		if isJoliet(vd) {
+			return vd
+		}
 	}
-	if !isPVD(pvd) {
-		return nil, ErrNotISO9660
+	return nil
+}
+
+// isJoliet reports whether a volume descriptor is a supplementary one with a
+// Joliet escape sequence.
+func isJoliet(vd []byte) bool {
+	if vd[0] != 0x02 || string(vd[1:6]) != "CD001" {
+		return false
 	}
-	if err := r.init(pvd); err != nil {
-		return nil, err
-	}
-	return r, nil
+	esc := string(vd[88:120])
+	return strings.Contains(esc, "%/@") || strings.Contains(esc, "%/C") || strings.Contains(esc, "%/E")
+}
+
+// setJoliet takes the Joliet tree from its volume descriptor.
+func (r *Reader) setJoliet(vd []byte) {
+	r.joliet = identifiers(vd, true)
+	root := vd[156:190]
+	r.jolietRootLBA = extentLBA(root)
+	r.jolietRootSize = int64(binary.LittleEndian.Uint32(root[10:14]))
+	r.jolietRootTime = r.rootRecordTime(root, "Joliet")
 }
 
 // newReader assumes a sector size DataOffset accepts; every caller has already
@@ -312,32 +365,40 @@ func (r *Reader) init(pvd []byte) error {
 
 	// Scan VDs at LBA 17, 18, … until the Set Terminator (type 0xFF), bounded so
 	// a missing terminator cannot run to the end of the image.
+	var lost []int64
+	var lostErr error
 	for lba := int64(17); lba < 17+maxVolumeDescriptors; lba++ {
 		vd, err := r.ReadSector(lba)
 		if err != nil {
-			r.issues = append(r.issues, fmt.Sprintf(
-				"volume descriptor at LBA %d unreadable, Joliet names may be unavailable: %s", lba, err))
-			break
+			if lostErr == nil {
+				lostErr = err
+			}
+			lost = append(lost, lba)
+			if !errors.Is(err, ddrescue.ErrNotRecovered) {
+				break // the image ends here, or the file is failing
+			}
+			continue
 		}
 		if len(vd) < 190 {
 			r.issues = append(r.issues, fmt.Sprintf("volume descriptor at LBA %d is short (%d bytes)", lba, len(vd)))
 			break
 		}
-		vdType := vd[0]
-		if vdType == 0xFF { // Set Terminator
+		if vd[0] == 0xFF { // Set Terminator
 			break
 		}
-		if vdType == 0x02 && string(vd[1:6]) == "CD001" {
-			// Supplementary VD — check for Joliet escape sequences in bytes 88–120.
-			esc := string(vd[88:120])
-			if strings.Contains(esc, "%/@") || strings.Contains(esc, "%/C") || strings.Contains(esc, "%/E") {
-				r.joliet = identifiers(vd, true)
-				jolietRoot := vd[156:190]
-				r.jolietRootLBA = extentLBA(jolietRoot)
-				r.jolietRootSize = int64(binary.LittleEndian.Uint32(jolietRoot[10:14]))
-				r.jolietRootTime = r.rootRecordTime(jolietRoot, "Joliet")
-			}
+		if isJoliet(vd) {
+			r.setJoliet(vd)
+		} else if len(lost) > 0 && string(vd[1:6]) != "CD001" {
+			break // the terminator was among the lost ones
 		}
+	}
+	if len(lost) > 0 {
+		var effect string
+		if !r.HasJoliet() {
+			effect = ", Joliet names may be unavailable"
+		}
+		r.issues = append(r.issues, fmt.Sprintf("%d volume descriptor sectors from LBA %d on are unreadable%s: %s",
+			len(lost), lost[0], effect, lostErr))
 	}
 	r.detectRockRidge()
 	return nil
@@ -379,13 +440,15 @@ type treeRR struct {
 // are settled before any walk and the walk never changes state another
 // goroutine reads.
 func (r *Reader) detectRockRidge() {
-	var err error
-	r.rr, err = r.probeTree(r.rootLBA)
-	if err != nil {
-		// Without this the names would silently fall back to 8.3 with no
-		// explanation.
-		r.issues = append(r.issues, fmt.Sprintf(
-			"the root directory sector could not be read, so Rock Ridge names are unavailable: %s", err))
+	if !r.FromJoliet {
+		var err error
+		r.rr, err = r.probeTree(r.rootLBA)
+		if err != nil {
+			// Without this the names would silently fall back to 8.3 with no
+			// explanation.
+			r.issues = append(r.issues, fmt.Sprintf(
+				"the root directory sector could not be read, so Rock Ridge names are unavailable: %s", err))
+		}
 	}
 	if r.HasJoliet() {
 		// An unreadable Joliet root is reported by the walk that reads it.

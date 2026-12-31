@@ -78,6 +78,7 @@ type Superblock struct {
 	FeatureROCompat uint32
 	UUID            [16]byte
 	VolumeName      string
+	BlockGroup      uint16 // the group this copy says it belongs to; 0 for RevOriginal
 	BackupGroup     uint32 // which group this copy came from; 0 = primary
 }
 
@@ -113,6 +114,7 @@ func parseSuperblock(buf []byte) (*Superblock, error) {
 	}
 	if sb.RevLevel >= RevDynamic {
 		sb.InodeSize = binary.LittleEndian.Uint16(buf[88:90])
+		sb.BlockGroup = binary.LittleEndian.Uint16(buf[90:92])
 		sb.FeatureCompat = binary.LittleEndian.Uint32(buf[92:96])
 		sb.FeatureIncompat = binary.LittleEndian.Uint32(buf[96:100])
 		sb.FeatureROCompat = binary.LittleEndian.Uint32(buf[100:104])

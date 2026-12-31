@@ -44,7 +44,10 @@ type Driver interface {
 
 	// Probe reports whether this driver reads the volume at off within the
 	// image. It must not retain the reader.
-	Probe(r io.ReadSeeker, off int64) Verdict
+	//
+	// size is how much of the image a volume there can cover: up to the end of
+	// its partition, or of the image.
+	Probe(r io.ReadSeeker, off, size int64) Verdict
 
 	// PartitionMatches narrows which MBR partition types are worth trying when
 	// -fs selects this driver explicitly. Nil tries every used partition, which
@@ -59,7 +62,7 @@ type Driver interface {
 
 // VerdictKind is what a probe concluded.
 //
-// It has three values rather than being a bool. An image whose boot sector or
+// It is not a bool, because an image whose boot sector or
 // volume descriptor was never recovered is not "some other format". Reporting
 // it as one would answer "no filesystem found" in exactly the case a rescue map
 // exists for.
@@ -70,6 +73,10 @@ const (
 	No VerdictKind = iota
 	// Yes means this driver reads what is here.
 	Yes
+	// Spare means this driver reads what is here, from a backup copy of the
+	// header. Such a copy can outlive its volume, so a Yes from any driver at
+	// any offset is preferred.
+	Spare
 	// Damaged means the bytes needed to decide were never recovered.
 	Damaged
 )
@@ -89,6 +96,10 @@ type Verdict struct {
 
 // Recognized is the verdict of a driver that reads what is at the offset.
 func Recognized(hint any) Verdict { return Verdict{Kind: Yes, Hint: hint} }
+
+// RecognizedBySpare is the verdict of a driver that reads what is at the offset
+// only through a backup copy of the volume's header.
+func RecognizedBySpare(hint any) Verdict { return Verdict{Kind: Spare, Hint: hint} }
 
 // Unrecovered is the verdict of a driver that could not decide, because the
 // bytes it needed were never recovered.

@@ -105,7 +105,7 @@ func TestOpenReadsAFileWhole(t *testing.T) {
 func TestProbeRejectsSomethingElse(t *testing.T) {
 	// An image of zeros is not ext2, and reporting that is different from
 	// reporting that the bytes were never recovered.
-	v := New().Probe(zeroReader{}, 0)
+	v := New().Probe(zeroReader{}, 0, 0)
 	if v.Kind != fstool.No {
 		t.Errorf("probe of zeros = %v; want No", v.Kind)
 	}

@@ -19,6 +19,8 @@ type fakeDriver struct {
 	// magic is the byte a probe looks for at the offset, so detection order and
 	// partition selection can be exercised.
 	magic byte
+	// spareMagic marks a volume recognized only by a backup of its header.
+	spareMagic byte
 	// damagedAt makes the probe report that the bytes it needed were never
 	// recovered, the case a bool verdict cannot express.
 	damagedAt func(off int64) error
@@ -53,7 +55,7 @@ func (d *fakeDriver) Flags(fs *FlagSet) {
 	d.flagVal = fs.Bool(d.flag, false, "fake flag for "+d.name)
 }
 
-func (d *fakeDriver) Probe(r io.ReadSeeker, off int64) Verdict {
+func (d *fakeDriver) Probe(r io.ReadSeeker, off, _ int64) Verdict {
 	if d.damagedAt != nil {
 		if err := d.damagedAt(off); err != nil {
 			return Unrecovered(err)
@@ -66,6 +68,9 @@ func (d *fakeDriver) Probe(r io.ReadSeeker, off int64) Verdict {
 	buf := make([]byte, 1)
 	if _, err := ra.ReadAt(buf, off); err != nil {
 		return Rejected()
+	}
+	if buf[0] == d.spareMagic && d.spareMagic != 0 {
+		return RecognizedBySpare("spare-" + d.name)
 	}
 	if buf[0] != d.magic {
 		return Rejected()

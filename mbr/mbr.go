@@ -148,11 +148,16 @@ type Entry struct {
 // that stops silently claims there are none.
 const maxEBRChain = 128
 
+// ErrChain reports a chain of extended boot records that could not be followed
+// to its end. The partitions found are returned with it.
+var ErrChain = errors.New("mbr: the extended partition chain is broken")
+
 // Partitions returns every usable partition on the disk: the primary entries
-// plus the logical partitions inside any extended partition. A GPT protective
+// plus the logical partitions inside the extended partitions. A GPT protective
 // MBR yields no entries, since its single entry describes no filesystem.
-// Errors walking the extended chain stop the walk; the partitions found before
-// the failure are still returned.
+//
+// An error wrapping ErrChain comes with the partitions that were found: the
+// primary ones never depend on a chain, nor one chain on another.
 func Partitions(r io.ReaderAt) ([]Entry, error) {
 	m, err := Read(io.NewSectionReader(r, 0, SectorSize))
 	if err != nil {
@@ -163,48 +168,62 @@ func Partitions(r io.ReaderAt) ([]Entry, error) {
 	}
 
 	var out []Entry
-	var extStart int64 = -1
+	var chains []int64
 	for i := range m.Partitions {
 		p := m.Partitions[i]
-		if p.Unused() {
-			continue
+		switch {
+		case p.Unused():
+		case IsExtended(p.PartitionType):
+			chains = append(chains, p.Offset())
+		default:
+			out = append(out, Entry{Partition: p, Index: i + 1})
 		}
-		if IsExtended(p.PartitionType) {
-			if extStart < 0 {
-				extStart = p.Offset()
-			}
-			continue
-		}
-		out = append(out, Entry{Partition: p, Index: i + 1})
-	}
-	if extStart < 0 {
-		return out, nil
 	}
 
-	// Each EBR holds up to two entries: the logical partition, at an offset
-	// relative to that EBR, and a link to the next EBR, relative to the start
-	// of the extended partition.
-	seen := make(map[int64]struct{})
-	next := extStart
-	for n := 1; ; n++ {
-		if n > maxEBRChain {
-			return out, fmt.Errorf("mbr: extended partition chain is longer than %d records; stopped at offset %d",
-				maxEBRChain, next)
+	w := ebrWalker{r: r, seen: make(map[int64]struct{})}
+	var errs []error
+	for _, start := range chains {
+		if err := w.chain(start); err != nil {
+			errs = append(errs, err)
 		}
-		if _, ok := seen[next]; ok {
-			return out, fmt.Errorf("mbr: extended partition chain loops at offset %d", next)
-		}
-		seen[next] = struct{}{}
+	}
+	return append(out, w.found...), errors.Join(errs...)
+}
 
-		ebr, err := Read(io.NewSectionReader(r, next, SectorSize))
+// ebrWalker follows the extended boot records. Its state spans every extended
+// partition on the disk, so the length cap and the logical numbering do too.
+type ebrWalker struct {
+	r       io.ReaderAt
+	seen    map[int64]struct{}
+	records int
+	found   []Entry
+}
+
+// chain walks the records of the extended partition at start. Each holds up to
+// two entries: the logical partition, at an offset relative to that record, and
+// a link to the next one, relative to the start of the extended partition.
+func (w *ebrWalker) chain(start int64) error {
+	for next := start; ; {
+		w.records++
+		if w.records > maxEBRChain {
+			return fmt.Errorf("%w: it is longer than %d records; stopped at offset %d", ErrChain, maxEBRChain, next)
+		}
+		if _, ok := w.seen[next]; ok {
+			return fmt.Errorf("%w: it loops at offset %d", ErrChain, next)
+		}
+		w.seen[next] = struct{}{}
+
+		ebr, err := Read(io.NewSectionReader(w.r, next, SectorSize))
+		if errors.Is(err, ErrNotMBR) {
+			// ErrNotMBR would tell a caller that the disk has no table.
+			return fmt.Errorf("%w: the boot record at offset %d has no signature", ErrChain, next)
+		}
 		if err != nil {
-			return out, fmt.Errorf("mbr: read extended boot record at offset %d: %w", next, err)
+			return fmt.Errorf("%w: reading the boot record at offset %d: %w", ErrChain, next, err)
 		}
 		// Entry 0 is the logical partition and entry 1 is the link to the next
 		// record. An entry 0 that is itself an extended type describes no
-		// filesystem, so it is skipped here as the primary loop above skips
-		// extended entries; returning it would give a caller a partition that
-		// cannot hold a filesystem.
+		// filesystem and is skipped, as Partitions skips a primary one.
 		if p := ebr.Partitions[0]; !p.Unused() && !IsExtended(p.PartitionType) {
 			// The logical partition's LBA is relative to its own EBR. It is
 			// summed in int64 and checked before it goes back into the uint32
@@ -213,17 +232,16 @@ func Partitions(r io.ReaderAt) ([]Entry, error) {
 			// of failing.
 			lba := next/SectorSize + int64(p.FirstSectorLBA)
 			if lba > math.MaxUint32 {
-				return out, fmt.Errorf("mbr: logical partition %d starts at LBA %d, past what a partition entry can address",
-					n, lba)
+				return fmt.Errorf("%w: logical partition %d starts at LBA %d, past what a partition entry can address",
+					ErrChain, w.records, lba)
 			}
 			p.FirstSectorLBA = uint32(lba) //nolint:gosec // bounded against math.MaxUint32 just above
-			out = append(out, Entry{Partition: p, Index: n, Logical: true})
+			w.found = append(w.found, Entry{Partition: p, Index: w.records, Logical: true})
 		}
 		link := ebr.Partitions[1]
 		if link.Unused() || !IsExtended(link.PartitionType) {
-			break
+			return nil
 		}
-		next = extStart + link.Offset()
+		next = start + link.Offset()
 	}
-	return out, nil
 }

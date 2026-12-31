@@ -287,7 +287,7 @@ func TestNotAnAppleDisk(t *testing.T) {
 // the second.
 func TestAnUnreadableBlockZeroIsNotErrNotAPM(t *testing.T) {
 	img, _ := build(t, testapm.Options{}, hfsParts()...)
-	r := damaged(t, img, [2]int{0, 512 * 2})
+	r := damaged(t, img, [2]int{0, 512 * 64})
 	_, err := ReadMap(r, int64(len(img)))
 	if err == nil {
 		t.Fatal("reading an image whose first blocks are gone returned no error")
@@ -405,5 +405,35 @@ func TestTypePredicates(t *testing.T) {
 				t.Errorf("IsFilesystem = %v; want %v", got, tc.canHold)
 			}
 		})
+	}
+}
+
+// A map read at twice its stride shows every second entry, at twice its offset.
+func TestLosingTheFirstEntryDoesNotDoubleTheStride(t *testing.T) {
+	for _, lost := range [][2]int{{512, 512}, {0, 512}, {0, 1024}, {512, 1024}} {
+		img, _ := build(t, testapm.Options{}, append(hfsParts(), hfsParts()...)...)
+		m, err := ReadMap(damaged(t, img, lost), int64(len(img)))
+		if err != nil {
+			t.Fatalf("lost %v: %v", lost, err)
+		}
+		if m.BlockSize != 512 {
+			t.Errorf("lost %v: the map was read at %d; want 512", lost, m.BlockSize)
+		}
+		var damage bool
+		for _, is := range m.Issues {
+			damage = damage || is.Damage
+		}
+		if !damage {
+			t.Errorf("lost %v: nothing was reported", lost)
+		}
+	}
+	// The same at a stride of 2048, where the smaller ones find one entry.
+	img, _ := build(t, testapm.Options{BlockSize: 2048}, append(hfsParts(), hfsParts()...)...)
+	m, err := ReadMap(damaged(t, img, [2]int{0, 2048}), int64(len(img)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.BlockSize != 2048 {
+		t.Errorf("the map was read at %d; want 2048", m.BlockSize)
 	}
 }

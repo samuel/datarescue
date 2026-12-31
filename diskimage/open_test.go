@@ -36,8 +36,13 @@ func writeImage(t *testing.T, size int, parts ...mbr.Partition) string {
 }
 
 // acceptAt returns an Accept predicate matching exactly one offset.
-func acceptAt(want int64) func(io.ReadSeeker, int64) bool {
-	return func(_ io.ReadSeeker, off int64) bool { return off == want }
+func acceptAt(want int64) func(io.ReadSeeker, int64, int64) Match {
+	return func(_ io.ReadSeeker, off, _ int64) Match {
+		if off == want {
+			return FullMatch
+		}
+		return NoMatch
+	}
 }
 
 func TestOpenExplicitOffset(t *testing.T) {
@@ -543,7 +548,12 @@ func TestAutoDetectionSkipsTheMapAndDriverPartitions(t *testing.T) {
 	// map at all — it is tried first by design, so that a bare volume is never
 	// reinterpreted as a partitioned disk. The first offer must then be the HFS
 	// partition, not the map at block 1 or the driver partition after it.
-	im, err := Open(path, Options{Offset: -1, Accept: func(_ io.ReadSeeker, off int64) bool { return off != 0 }})
+	im, err := Open(path, Options{Offset: -1, Accept: func(_ io.ReadSeeker, off, _ int64) Match {
+		if off != 0 {
+			return FullMatch
+		}
+		return NoMatch
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +591,7 @@ func TestCompressedImage(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Open(path, Options{Offset: -1, Accept: func(io.ReadSeeker, int64) bool { return false }})
+	_, err := Open(path, Options{Offset: -1, Accept: func(io.ReadSeeker, int64, int64) Match { return NoMatch }})
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Open returned %v, want ErrNotFound", err)
 	}

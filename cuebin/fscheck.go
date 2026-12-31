@@ -134,9 +134,13 @@ func CheckFilesystem(src *Source, tracks []CueTrack, vr *VerifyResult) *FSResult
 	// Try Apple Partition Map / HFS.
 	sec0, err := iso.ReadUserData(ra, 0, sectorSize)
 	if err != nil {
-		// Returning FSUnknown silently would claim the disc has no filesystem,
-		// when in fact sector 0 could not be read.
-		res.addIssue("sector 0 would not read, so no partition map could be looked for: %s", err)
+		// The map does not need sector 0, so look for it. Returning FSUnknown
+		// silently would claim the disc has no filesystem.
+		if out := parseAPM(ra, sectorSize, vr); out.Type == FSHFS {
+			out.Issues = append(res.Issues, out.Issues...)
+			return out
+		}
+		res.addIssue("sector 0 would not read, and no partition map was found: %s", err)
 		return res
 	}
 	// A driver descriptor record in sector 0 says this is an Apple-formatted

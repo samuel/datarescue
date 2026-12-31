@@ -288,19 +288,16 @@ func ReadMap(r io.ReaderAt, size int64) (*Map, error) {
 
 	// Block 0 is read at 512 bytes whatever it then says the device block size
 	// is, because that is where the record is defined to live.
+	// The record is not needed to read the map: every entry carries its own
+	// start and count, and only the stride is unknown, which the probe below
+	// recovers.
 	head := make([]byte, EntrySize)
-	if _, err := r.ReadAt(head, 0); err != nil {
-		// Block 0 was not recovered. That is different from "this disk has no
-		// map", and it is the case a rescue map exists to report.
-		return nil, fmt.Errorf("apm: reading block 0: %w", err)
-	}
-	if d, err := Read(bytes.NewReader(head)); err == nil {
+	_, headErr := r.ReadAt(head, 0)
+	if headErr != nil {
+		m.addIssue(0, fmt.Errorf("block 0 would not read, so the block size was found by probing: %w", headErr))
+	} else if d, err := Read(bytes.NewReader(head)); err == nil {
 		m.DDR, m.HasDDR = *d, true
 	} else if errors.Is(err, ErrNotAPM) {
-		// A map is readable without its driver descriptor record: every entry
-		// carries its own start and count, and only the stride is unknown,
-		// which the probe below recovers. A disk whose very first sector is the
-		// one the drive could not read is exactly this case.
 		m.addIssue(0, errors.New("no driver descriptor record in block 0; the block size was found by probing"))
 	} else {
 		return nil, err
@@ -308,6 +305,11 @@ func ReadMap(r io.ReaderAt, size int64) (*Map, error) {
 
 	bs, probeErr := m.findBlockSize(r, size)
 	if bs == 0 {
+		if headErr != nil {
+			// This is different from "this disk has no map", and it is the case
+			// a rescue map exists to report.
+			return nil, fmt.Errorf("apm: reading block 0: %w", headErr)
+		}
 		return nil, probeErr
 	}
 	m.BlockSize = bs
@@ -337,22 +339,23 @@ func (m *Map) findBlockSize(r io.ReaderAt, size int64) (int, error) {
 		}
 	}
 
-	buf := make([]byte, EntrySize)
 	var firstIOErr error
-	for _, bs := range candidates {
-		// Entry 1 has to fit inside the image before it is worth a read.
-		if size > 0 && int64(2)*int64(bs) > size {
-			continue
+	var best stride
+	for i, bs := range candidates {
+		st, err := probeStride(r, size, bs)
+		if err != nil && firstIOErr == nil {
+			firstIOErr = err
 		}
-		if _, err := r.ReadAt(buf, int64(bs)); err != nil {
-			if firstIOErr == nil {
-				firstIOErr = err
-			}
-			continue
+		if st.betterThan(best) {
+			best = st
 		}
-		if sig := [2]byte{buf[0], buf[1]}; sig != PartitionSignature && sig != OldSignature {
-			continue
+		// The declared size wins outright when the map agrees with it: a hybrid
+		// disc can carry a map at each of two strides.
+		if i == 0 && m.HasDDR && bs == int(m.DDR.BlockSize) && st.complete {
+			break
 		}
+	}
+	if bs := best.blockSize; bs != 0 {
 		if m.HasDDR && bs != int(m.DDR.BlockSize) {
 			m.addNote(0, fmt.Errorf("the driver descriptor record declares a block size of %d but the map is written at %d",
 				m.DDR.BlockSize, bs))
@@ -374,6 +377,66 @@ func (m *Map) findBlockSize(r io.ReaderAt, size int64) (int, error) {
 		return 0, fmt.Errorf("apm: reading the partition map: %w", firstIOErr)
 	}
 	return 0, ErrNotAPM
+}
+
+// stride is what reading the map at one block size came to.
+type stride struct {
+	blockSize int
+	// entries counts the signatures found, 0 when there is no map at this size.
+	entries int
+	// complete reports that no block of the declared count read as something
+	// other than an entry.
+	complete bool
+}
+
+// betterThan prefers a map that is as long as it says, then the longer one. At
+// a multiple of the true block size every second or fourth entry is found, so
+// the signature alone does not settle it.
+func (s stride) betterThan(o stride) bool {
+	if s.entries == 0 || o.entries == 0 {
+		return s.entries > o.entries
+	}
+	if s.complete != o.complete {
+		return s.complete
+	}
+	return s.entries > o.entries
+}
+
+// probeStride looks for the map at one block size. Leading entries that will
+// not read are stepped over. The error is the first read failure.
+func probeStride(r io.ReaderAt, size int64, bs int) (stride, error) {
+	st := stride{blockSize: bs, complete: true}
+	var firstErr error
+	buf := make([]byte, EntrySize)
+	last := 1 + maxProbeAfterLoss
+	for i := 1; i <= min(last, maxEntries); i++ {
+		off := int64(i) * int64(bs)
+		if size > 0 && off+EntrySize > size {
+			st.complete = false
+			break
+		}
+		if _, err := r.ReadAt(buf, off); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		p, err := ReadEntry(bytes.NewReader(buf))
+		if err != nil {
+			st.complete = false
+			break
+		}
+		if st.entries == 0 {
+			last = int(min(p.MapBlockCount, maxEntries))
+			// A count that does not reach the entry carrying it is wrong.
+			st.complete = last >= i
+		}
+		st.entries++
+	}
+	if st.entries == 0 {
+		return stride{}, firstErr
+	}
+	return st, firstErr
 }
 
 func plausibleBlockSize(n int) bool {

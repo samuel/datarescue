@@ -32,6 +32,8 @@ type Volume struct {
 	// is.
 	size int64
 	MDB  MDB
+	// FromSpare is set when MDB is the spare copy.
+	FromSpare bool
 
 	// diags are the problems noticed so far, drained by Diagnostics.
 	diags []Diagnostic
@@ -98,7 +100,30 @@ func Open(r io.ReaderAt, off, size int64) (*Volume, error) {
 	v.diag(DiagAlternateMDB, 0, "the master directory block would not read (%s); using the spare copy at byte %d",
 		primaryErr, altMDBOffset(size))
 	v.MDB = *alt
+	v.FromSpare = true
+	if err := v.checkCatalogHeader(); err != nil {
+		return nil, fmt.Errorf("%w; the spare copy belongs to a volume that starts elsewhere: %w", primaryErr, err)
+	}
 	return v.finish()
+}
+
+// checkCatalogHeader looks for the catalog's header node where the spare master
+// directory block puts it. A partition at the end of a disk ends where the disk
+// does, so its spare copy is also found from the start of the disk, where
+// everything it locates is wrong. A node that will not read proves nothing.
+func (v *Volume) checkCatalogHeader() error {
+	node, err := v.readCatalogNode(0, logicalBlockSize)
+	if err != nil {
+		return nil //nolint:nilerr // damage to the catalog is reported when it is walked
+	}
+	var desc BTreeDescriptor
+	if err := binary.Read(bytes.NewReader(node), binary.BigEndian, &desc); err != nil {
+		return fmt.Errorf("hfs: read catalog header: %w", err)
+	}
+	if desc.NodeType != BTreeNodeTypeHeader {
+		return errors.New("hfs: no catalog where it says")
+	}
+	return nil
 }
 
 // mdbOffset is where the master directory block sits: logical block 2.

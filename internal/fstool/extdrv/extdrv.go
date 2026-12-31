@@ -33,9 +33,11 @@ func (*Driver) Flags(*fstool.FlagSet) {}
 // The three answers are kept apart. No superblock means "some other format". A
 // failed read means the bytes needed to decide were never recovered, which is
 // the case the rescue map exists for and must not be reported as the first.
-func (*Driver) Probe(r io.ReadSeeker, off int64) fstool.Verdict {
+func (*Driver) Probe(r io.ReadSeeker, off, _ int64) fstool.Verdict {
 	fs, err := extfs.Open(r, off)
 	switch {
+	case err == nil && fs.Superblock().BackupGroup != 0:
+		return fstool.RecognizedBySpare(fs)
 	case err == nil:
 		return fstool.Recognized(fs)
 	case errors.Is(err, extfs.ErrNotExt2):

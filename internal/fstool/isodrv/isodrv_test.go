@@ -266,7 +266,7 @@ func TestProbeRejectsSomethingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close() //nolint:errcheck // read-only
-	if v := New().Probe(f, 0); v.Kind != fstool.No {
+	if v := New().Probe(f, 0, 0); v.Kind != fstool.No {
 		t.Errorf("probe of zeros = %v; want No — that is not an ISO, and not damage", v.Kind)
 	}
 }

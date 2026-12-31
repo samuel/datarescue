@@ -73,24 +73,43 @@ func TestRegressionInfiniteFile(t *testing.T) {
 	}
 }
 
-// The volume declares a 1 TB disk that the image does not contain. Opening must
-// succeed on the readable FAT copy rather than failing outright, and the entries
-// backed by absent sectors must be marked unreadable rather than read as free.
+// The boot sector declares a 1 TB disk whose FAT alone is larger than the
+// image. The backup boot sector still has the volume's real geometry.
 func TestRegressionFakeBigDisk(t *testing.T) {
 	t.Parallel()
 	fs := openFAT(t, fatcatFakeBigDisk)
-	if len(fs.Tables) == 0 {
-		t.Fatal("no FAT copy loaded")
+	if !fs.FromBackup {
+		t.Error("the backup boot sector was not used")
 	}
-	t.Logf("copies loaded: %v", fs.TableCopies)
-	var unreadable int
-	for _, tb := range fs.Tables {
-		unreadable += tb.UnreadableEntries()
+	if got := int64(fs.TotalSectors) * int64(fs.SectorSize); got != 128<<20 {
+		t.Errorf("the volume is %d bytes; want the image's 128 MiB", got)
 	}
-	if unreadable == 0 {
-		t.Error("no entries marked unreadable although the image is far shorter than the declared volume")
+	if len(fs.Tables) != 2 {
+		t.Errorf("%d FAT copies loaded; want 2", len(fs.Tables))
 	}
-	t.Logf("%d entries lie in sectors the image does not contain", unreadable)
+}
+
+// The boot sector sizes the tables, so what it asks for is bounded by the image.
+func TestTablesAreBoundedByTheImage(t *testing.T) {
+	t.Parallel()
+	const size = 1 << 20
+	img := make([]byte, size)
+	copy(img, decompressGZImage(t, fat32Image)[:512])
+	img[0x10] = 255                                        // FAT copies
+	binary.LittleEndian.PutUint32(img[0x24:], 256<<20/512) // sectors per FAT
+	if _, err := fat.Open(bytes.NewReader(img), 0); err == nil {
+		t.Error("a FAT larger than the image opened")
+	}
+
+	// Copies past the end of the image are not allocated either.
+	binary.LittleEndian.PutUint32(img[0x24:], 1024)
+	fs, err := fat.Open(bytes.NewReader(img), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.Tables) > size/(1024*512)+1 {
+		t.Errorf("%d FAT copies were read from a %d-byte image", len(fs.Tables), size)
+	}
 }
 
 // Two directory entries share one cluster. The FAT itself is consistent — the

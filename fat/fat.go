@@ -87,10 +87,12 @@ type FAT struct {
 	ClusterSize         int
 	FATTableSize        int
 	TotalSectors        uint32
-	RootCluster         uint32  // FAT32 only
-	FSInfo              *FSInfo // FAT32 only; nil if not present or signatures invalid
-	BootSector          *BootSector
-	Type                Type
+	RootCluster         uint32 // FAT32 only
+	// FromBackup is set when the backup boot sector was used.
+	FromBackup bool
+	FSInfo     *FSInfo // FAT32 only; nil if not present or signatures invalid
+	BootSector *BootSector
+	Type       Type
 	// Tables holds the FAT copies that were read successfully; TableCopies gives
 	// the on-disk copy index of each, since an unreadable copy is skipped.
 	Tables      []Table
@@ -134,6 +136,9 @@ const (
 	// DiagVolumeSizeMismatch means the volume declares more sectors than the
 	// image holds.
 	DiagVolumeSizeMismatch DiagnosticKind = "volume_size_mismatch"
+	// DiagBackupBootSector means a FAT32 volume was opened from the copy of its
+	// boot sector.
+	DiagBackupBootSector DiagnosticKind = "backup_boot_sector"
 	// DiagRootClusterZero means a FAT32 boot sector declares no root cluster.
 	DiagRootClusterZero DiagnosticKind = "root_cluster_zero"
 )
@@ -512,6 +517,35 @@ func (f *FAT) setFATTableSize(sectorsPerFAT int64) error {
 }
 
 func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
+	f, primaryErr := openAt(r, offset, 0)
+	if primaryErr == nil {
+		return f, nil
+	}
+	for _, sectorSize := range []int64{512, 1024, 2048, 4096} {
+		f, err := openAt(r, offset, backupBootSector*sectorSize)
+		if err != nil || int64(f.SectorSize) != sectorSize {
+			continue
+		}
+		f.FromBackup = true
+		f.diags = slices.Insert(f.diags, 0, Diagnostic{
+			Kind:    DiagBackupBootSector,
+			Message: fmt.Sprintf("fat: boot sector unusable (%s); using the backup in sector %d", primaryErr, backupBootSector),
+		})
+		return f, nil
+	}
+	// The primary's failure separates "this is not FAT" from "the boot sector
+	// was never recovered".
+	return nil, primaryErr
+}
+
+// backupBootSector is where a FAT32 volume keeps the copy of its boot sector.
+// The field naming it is in the boot sector itself, so once that is lost only
+// the value the format recommends is left to try.
+const backupBootSector = 6
+
+// openAt opens the volume at offset from the boot sector bootOff bytes into it,
+// which is 0 for the primary one.
+func openAt(r io.ReadSeeker, offset, bootOff int64) (*FAT, error) {
 	// The image's own length bounds everything the boot sector declares: a
 	// volume claiming more sectors than the image holds must not turn a chain
 	// into an allocation nothing bounds.
@@ -519,7 +553,7 @@ func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
 	if err != nil {
 		imageEnd = 0
 	}
-	if _, err := r.Seek(offset, io.SeekStart); err != nil {
+	if _, err := r.Seek(offset+bootOff, io.SeekStart); err != nil {
 		return nil, err
 	}
 	f := &FAT{
@@ -532,6 +566,9 @@ func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
 		return nil, err
 	}
 	f.BootSector = bs
+	if bootOff != 0 && (bs.BIOSParameterBlock.SectorsPerFAT != 0 || binary.LittleEndian.Uint16(rawBS[0x32:]) != backupBootSector) {
+		return nil, fmt.Errorf("%w: not a FAT32 backup boot sector", ErrNotFAT)
+	}
 	switch bs.BIOSParameterBlock.BytesPerSector {
 	case 128, 256, 512, 1024, 2048, 4096:
 	default:
@@ -602,6 +639,12 @@ func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
 		}
 	}
 	fatOffset := offset + int64(bs.BIOSParameterBlock.ReservedSectors)*int64(f.SectorSize)
+	// The table's size comes from the boot sector and is allocated in one piece.
+	// The clusters come after the tables, so an image that ends inside the first
+	// one holds no files.
+	if f.imageEnd > 0 && fatOffset+int64(f.FATTableSize) > f.imageEnd {
+		return nil, fmt.Errorf("fat: the %d-byte FAT at offset %d runs past the end of the image", f.FATTableSize, fatOffset)
+	}
 	for range int(bs.BIOSParameterBlock.NumberOfFATs) {
 		f.FATTableOffsets = append(f.FATTableOffsets, fatOffset)
 		fatOffset += int64(f.FATTableSize)
@@ -625,6 +668,10 @@ func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
 	// Each copy is read independently: a bad sector in one copy must not make
 	// the volume unopenable when another copy is intact.
 	for i := range int(f.BootSector.BIOSParameterBlock.NumberOfFATs) {
+		if f.imageEnd > 0 && f.FATTableOffsets[i] >= f.imageEnd {
+			f.diag(DiagFATCopyUnreadable, "fat: FAT copies %d and later start past the end of the image", i)
+			break
+		}
 		t, err := f.ReadFATTable(i)
 		if err != nil {
 			f.diag(DiagFATCopyUnreadable, "fat: FAT copy %d is unreadable: %s", i, err)
@@ -646,6 +693,9 @@ func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
 	if len(f.Tables[0].Entries) > 0 {
 		//nolint:gosec // the media descriptor is by definition the low byte of FAT[0]
 		if got := byte(f.Tables[0].Entries[0]); got != byte(f.BootSector.BIOSParameterBlock.MediaType) {
+			if bootOff != 0 && f.Tables[0].Readable(0) {
+				return nil, fmt.Errorf("%w: no FAT where the backup boot sector puts it", ErrNotFAT)
+			}
 			f.diag(DiagMediaByteMismatch, "fat: FAT[0] media byte 0x%02X does not match BPB MediaType %s", got, f.BootSector.BIOSParameterBlock.MediaType)
 		}
 	}

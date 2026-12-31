@@ -51,9 +51,11 @@ func (d *Driver) ValidateFlags() error {
 // A boot sector that reads cleanly but does not describe a FAT volume is some
 // other format. One that would not read is the case the rescue map exists for,
 // and the two must be reported differently.
-func (*Driver) Probe(r io.ReadSeeker, off int64) fstool.Verdict {
+func (*Driver) Probe(r io.ReadSeeker, off, _ int64) fstool.Verdict {
 	f, err := fat.Open(r, off)
 	switch {
+	case err == nil && f.FromBackup:
+		return fstool.RecognizedBySpare(f)
 	case err == nil:
 		return fstool.Recognized(f)
 	case errors.Is(err, fat.ErrNotFAT):

@@ -263,7 +263,7 @@ func TestVerifyReportsACleanVolume(t *testing.T) {
 }
 
 func TestProbeRejectsSomethingElse(t *testing.T) {
-	v := New().Probe(zeroReader{}, 0)
+	v := New().Probe(zeroReader{}, 0, 0)
 	if v.Kind != fstool.No {
 		t.Errorf("probe of zeros = %v; want No — that is not FAT, and not damage", v.Kind)
 	}

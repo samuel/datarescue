@@ -318,3 +318,23 @@ func TestPartitionsExtendedChainPastTheAddressableEnd(t *testing.T) {
 		t.Errorf("got %d partitions; want none, the only one being unaddressable: %+v", len(parts), parts)
 	}
 }
+
+// A lost boot record costs the logical partitions after it in its own chain.
+func TestPartitionsLostBootRecord(t *testing.T) {
+	t.Parallel()
+	disk := make([]byte, 4<<20)
+	copy(disk, buildMBR(
+		Partition{PartitionType: TypeExtendedCHS, FirstSectorLBA: 1000, NumberOfSectors: 500},
+		Partition{PartitionType: 0x06, FirstSectorLBA: 64, NumberOfSectors: 100},
+		Partition{PartitionType: TypeExtendedLinux, FirstSectorLBA: 2000, NumberOfSectors: 500},
+	))
+	copy(disk[2000*SectorSize:], buildMBR(Partition{PartitionType: 0x83, FirstSectorLBA: 2, NumberOfSectors: 50}))
+
+	parts, err := Partitions(bytes.NewReader(disk))
+	if !errors.Is(err, ErrChain) || errors.Is(err, ErrNotMBR) {
+		t.Errorf("err = %v; want ErrChain and not ErrNotMBR", err)
+	}
+	if len(parts) != 2 || parts[0].FirstSectorLBA != 64 || parts[1].FirstSectorLBA != 2002 || !parts[1].Logical {
+		t.Errorf("partitions = %+v; want the primary one and the one in the second chain", parts)
+	}
+}

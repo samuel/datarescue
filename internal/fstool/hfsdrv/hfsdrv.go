@@ -72,18 +72,17 @@ func (d *Driver) location() (*time.Location, error) {
 // for. An HFS wrapper around an HFS+ volume is a third case and is reported as
 // such: it opens as an almost-empty volume, and "this disk is empty" is the
 // worst wrong answer a recovery tool can give.
-func (*Driver) Probe(r io.ReadSeeker, off int64) fstool.Verdict {
+func (*Driver) Probe(r io.ReadSeeker, off, size int64) fstool.Verdict {
 	ra, ok := r.(io.ReaderAt)
 	if !ok {
 		// An 86F image is decoded track by track, and no HFS volume lives in an
 		// 86Box PC floppy image.
 		return fstool.Rejected()
 	}
-	// The probe cannot know the volume's length, so it opens without one. That
-	// loses only the spare master directory block, which Open retries with the
-	// size once the partition is known.
-	_, err := hfs.Open(ra, off, 0)
+	v, err := hfs.Open(ra, off, size)
 	switch {
+	case err == nil && v.FromSpare:
+		return fstool.RecognizedBySpare(nil)
 	case err == nil:
 		return fstool.Recognized(nil)
 	case errors.Is(err, hfs.ErrNotHFS):

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"sync"
+
+	"samuelks.com/datarescue/ddrescue"
 )
 
 // FS is the filesystem handle. All exported methods are safe for concurrent reads.
@@ -58,24 +60,22 @@ func Open(r io.ReadSeeker, off int64) (*FS, error) {
 	}
 
 	sb, primaryErr := fs.readSuperblockAt(superblockOffset)
-	if primaryErr != nil {
-		fs.diag("primary superblock unreadable (%s); trying backups", primaryErr)
-		var backupErr error
-		sb, backupErr = fs.tryBackupSuperblocks()
-		if backupErr != nil {
-			// Report the primary failure, because it distinguishes "this is not
-			// ext2" from "the superblock was never recovered": a superblock
-			// that read but held the wrong magic means the first, one that
-			// would not read means the second, and a caller probing an image
-			// acts on the difference. The backup sweep's summary says only that
-			// nothing was found, which would make every offset holding some
-			// other filesystem look like damage.
-			return nil, primaryErr
+	if primaryErr == nil {
+		if err := fs.load(sb); err != nil {
+			return nil, err
 		}
+		return fs, nil
 	}
+	if err := fs.openFromBackup(primaryErr); err != nil {
+		return nil, err
+	}
+	return fs, nil
+}
 
+// load takes sb as the volume's superblock and reads the group descriptors.
+func (fs *FS) load(sb *Superblock) error {
 	if unsupported := sb.unsupportedIncompatFlags(); unsupported != 0 {
-		return nil, fmt.Errorf("extfs: unsupported incompatible feature flags: 0x%08X", unsupported)
+		return fmt.Errorf("extfs: unsupported incompatible feature flags: 0x%08X", unsupported)
 	}
 	if sb.FeatureIncompat&FeatureIncompatRecover != 0 {
 		fs.diags = append(fs.diags, Diagnostic{
@@ -87,9 +87,9 @@ func Open(r io.ReadSeeker, off int64) (*FS, error) {
 	fs.blkSize = 1024 << sb.LogBlockSize
 
 	if err := fs.readGroupDescriptors(); err != nil {
-		return nil, fmt.Errorf("extfs: read block group descriptors: %w", err)
+		return fmt.Errorf("extfs: read block group descriptors: %w", err)
 	}
-	return fs, nil
+	return nil
 }
 
 // readSuperblockAt reads and parses the superblock at byteOffset from the FS start.
@@ -134,28 +134,62 @@ func (g geometry) matches(sb *Superblock) bool {
 		int64(sb.FirstDataBlock) == g.firstDataB
 }
 
-// tryBackupSuperblocks scans the backup superblock locations for each plausible
-// geometry, accepting only a copy whose own fields match the geometry that
-// located it.
-func (fs *FS) tryBackupSuperblocks() (*Superblock, error) {
+// openFromBackup opens the volume from the first backup superblock that proves
+// to be this volume's. When none does it returns primaryErr, which separates
+// "this is not ext2" from "the superblock was never recovered".
+func (fs *FS) openFromBackup(primaryErr error) error {
+	diags := len(fs.diags)
+	result := primaryErr
 	for _, group := range backupGroups {
 		for _, g := range geometries {
 			byteOff := g.blockOf(int64(group)) * g.blkSize
 			sb, err := fs.readSuperblockAt(byteOff)
-			if err != nil {
+			if err != nil || !g.matches(sb) {
 				continue
 			}
-			if !g.matches(sb) {
-				fs.diag("superblock candidate at byte offset %d has %d-byte blocks, not the %d assumed; ignoring",
-					byteOff, 1024<<sb.LogBlockSize, g.blkSize)
+			// The copies say which group they are in. One that disagrees is a
+			// superblock of a volume that starts somewhere else.
+			if sb.RevLevel >= RevDynamic && uint32(sb.BlockGroup) != group {
 				continue
 			}
-			fs.diag("using backup superblock from group %d at byte offset %d", group, byteOff)
 			sb.BackupGroup = group
-			return sb, nil
+			fs.diag("primary superblock unusable (%s); using the backup from group %d at byte offset %d",
+				primaryErr, group, byteOff)
+			err = fs.load(sb)
+			if err == nil {
+				err = fs.checkRoot()
+			}
+			if err == nil {
+				return nil
+			}
+			// A volume that is here and cannot be opened is worth more to the
+			// operator than what was wrong with the primary copy.
+			if !errors.Is(err, errNoRoot) && errors.Is(result, ErrNotExt2) {
+				result = err
+			}
+			fs.diags, fs.sb, fs.gds = fs.diags[:diags], nil, nil
 		}
 	}
-	return nil, errors.New("extfs: no readable superblock found (primary and all backup copies failed)")
+	return result
+}
+
+// errNoRoot reports that the root inode is not a directory.
+var errNoRoot = errors.New("extfs: the root inode is not a directory")
+
+// checkRoot looks for a directory at the root inode, which a superblock left
+// behind by an older filesystem does not have. A root that was never recovered
+// says nothing against the volume.
+func (fs *FS) checkRoot() error {
+	ino, err := fs.ReadInode(RootInodeNum)
+	switch {
+	case errors.Is(err, ddrescue.ErrNotRecovered):
+		return nil
+	case err != nil:
+		return fmt.Errorf("%w: %w", errNoRoot, err)
+	case !ino.IsDir():
+		return errNoRoot
+	}
+	return nil
 }
 
 // readGroupDescriptors reads the block group descriptor table, which starts in

@@ -262,6 +262,16 @@ which `-times=false` disables. An ISO 9660 entry has none: the reader does not
 parse the directory record's date and Rock Ridge `TF` is not among the tags it
 handles.
 
+### When the start of a volume is lost
+
+A volume whose first header is lost is opened from the second copy, where the
+format has one: a backup superblock on ext2/ext3, the spare master directory
+block on HFS, the backup boot sector on FAT32, the Joliet descriptor on
+ISO 9660. The tool says so, and `verify` and `extract` exit 1. Such a copy can be
+left over from a filesystem that was since replaced, so a volume with its first
+header intact, anywhere on the disk, is preferred. `-fs`, `-offset` and
+`-partition` choose another.
+
 ### Exit codes
 
 An exit code answers two separate questions, which is why there are four of
@@ -416,6 +426,9 @@ than silently ended: they decode as zero, which is indistinguishable from
 which is where a deleted or unlinked file's data still is; `-v` lists the
 contents of any orphan that parses as a directory.
 
+A FAT32 volume whose boot sector is lost opens from the backup in sector 6.
+FAT12 and FAT16 keep no backup.
+
 #### ext2 and ext3
 
 Optimized for recovery rather than for mounting: nothing is replayed from the
@@ -423,8 +436,9 @@ journal, and every size and index taken off the disk is bounded before it is
 used. A superblock or group descriptor table that will not read falls back to
 the backup copies, which sit at the sparse-super groups — 1, 3, 5, 7, 9, 25, 27
 and so on. A backup is accepted only when its own fields agree with the
-geometry that located it, so stale data left at a wrong-block-size offset is not
-mistaken for a superblock; `info` says which copy was used.
+geometry and the group that located it and the root directory is where it says,
+so a copy left by an older filesystem is not mistaken for this one's; `info` says
+which copy was used.
 
 The loss worth knowing about on ext2 is an *indirect* block. A file over twelve
 blocks keeps the addresses of the rest of its data in pointer blocks, so one of

@@ -1,11 +1,14 @@
 package iso
 
 import (
+	"bytes"
 	"io"
 	"io/fs"
 	"testing"
 
 	"samuelks.com/datarescue/internal/testfixture"
+
+	"samuelks.com/datarescue/ddrescue"
 )
 
 // testdata/hdiutil-hybrid.iso.gz is the output of
@@ -107,5 +110,41 @@ func TestRockRidgeWithNamesWinsOverJoliet(t *testing.T) {
 	}
 	if !e.HasPOSIX || r.UsesJoliet() || r.Names() != "Rock Ridge" {
 		t.Errorf("HasPOSIX %v, UsesJoliet %v, Names %q; want Rock Ridge", e.HasPOSIX, r.UsesJoliet(), r.Names())
+	}
+}
+
+// One lost descriptor must not cost the ones after it.
+func TestJolietSurvivesALostDescriptorBeforeIt(t *testing.T) {
+	t.Parallel()
+	b := newISOBuilder()
+	for range 21 {
+		b.alloc()
+	}
+	b.buildPVD(20, 2048, "PLAIN")
+	copy(b.sector(17), "\x00CD001\x01EL TORITO SPECIFICATION")
+	b.buildJolietSVD(18, 20, 2048, "JOLIET")
+	b.buildSetTerminator(19)
+	dotEntries(b.sector(20), 20, 20)
+	img := flatten(b)
+	for _, tc := range []struct {
+		lost       int64
+		fromJoliet bool
+	}{{17, false}, {16, true}} {
+		blocks := []ddrescue.Block{
+			{Offset: 0, Size: tc.lost * 2048, Status: ddrescue.BlockStatusFinished},
+			{Offset: tc.lost * 2048, Size: 2048, Status: ddrescue.BlockStatusFailedBlockBadSectors},
+			{Offset: (tc.lost + 1) * 2048, Size: int64(len(img)) - (tc.lost+1)*2048, Status: ddrescue.BlockStatusFinished},
+		}
+		ra, err := ddrescue.NewReader(bytes.NewReader(img), blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := OpenReader(ra)
+		if err != nil {
+			t.Fatalf("sector %d lost: %v", tc.lost, err)
+		}
+		if !r.HasJoliet() || r.FromJoliet != tc.fromJoliet || len(r.Issues()) == 0 {
+			t.Errorf("sector %d lost: Joliet %v, from Joliet %v, issues %v", tc.lost, r.HasJoliet(), r.FromJoliet, r.Issues())
+		}
 	}
 }

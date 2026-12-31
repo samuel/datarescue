@@ -36,18 +36,29 @@ type probeDamage struct {
 	err    error
 }
 
-func (p *prober) accept(r io.ReadSeeker, off int64) bool {
+func (p *prober) accept(r io.ReadSeeker, off, size int64) diskimage.Match {
+	spare := false
 	for _, d := range p.drivers {
-		switch v := d.Probe(r, off); v.Kind {
+		switch v := d.Probe(r, off, size); v.Kind {
 		case Yes:
 			p.hit, p.hint = d, v.Hint
-			return true
+			return diskimage.FullMatch
+		case Spare:
+			spare = true
+			// The first one, which is the one diskimage falls back to. A Yes
+			// anywhere later replaces it.
+			if p.hit == nil {
+				p.hit, p.hint = d, v.Hint
+			}
 		case Damaged:
 			p.damaged = append(p.damaged, probeDamage{driver: d, off: off, err: v.Err})
 		case No:
 		}
 	}
-	return false
+	if spare {
+		return diskimage.SpareMatch
+	}
+	return diskimage.NoMatch
 }
 
 // undecided is the error for a detection that failed where a driver could not
@@ -136,20 +147,9 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 		}
 		return nil, nil, nil, wrapOpen(path, err)
 	}
-	if p.hit == nil {
-		// An explicit -offset or -partition skips the probe, so nothing has
-		// identified the format yet. Ask each driver about the given offset.
-		for _, d := range p.drivers {
-			switch v := d.Probe(im.Reader, im.Offset); v.Kind {
-			case Yes:
-				return d, im, v.Hint, nil
-			case Damaged:
-				im.Close() //nolint:errcheck // read-only
-				return nil, nil, nil, fmt.Errorf("%s: could not determine whether this is %s: %w",
-					path, d.Name(), v.Err)
-			case No:
-			}
-		}
+	// An explicit -offset or -partition skips the probe, so nothing has
+	// identified the format yet. Ask the drivers about the given offset.
+	if p.hit == nil && p.accept(im.Reader, im.Offset, im.Size-im.Offset) == diskimage.NoMatch {
 		source := im.Source
 		// Nothing at the offset the operator named. The image itself may still
 		// be a Wii disc, which is a more useful answer than "no volume here".
@@ -159,11 +159,15 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 			MapPath: im.MapPath,
 			Blocks:  im.Blocks,
 			Size:    im.Size,
+			Issues:  im.Issues,
 			Err:     fmt.Errorf("%w: no filesystem at %s", diskimage.ErrNotFound, source),
 		}
 		im.Close() //nolint:errcheck // read-only
 		if werr := unsupportedWii(path, cause); werr != nil {
 			return nil, nil, nil, werr
+		}
+		if len(p.damaged) > 0 {
+			return nil, nil, nil, p.undecided(path, cause)
 		}
 		return nil, nil, nil, fmt.Errorf("%s: no %s volume at %s; %s",
 			path, orList(driverNames(drivers)), source, hint(drivers))

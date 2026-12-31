@@ -491,3 +491,31 @@ func TestForcedFormatReportsWhatWasNeverRecovered(t *testing.T) {
 		t.Errorf("Detect = %v; want the probe's own reason", err)
 	}
 }
+
+// A volume known only by its spare header is used when nothing else is found.
+func TestDetectRanksASpareHeaderLast(t *testing.T) {
+	t.Parallel()
+	d := ext()
+	d.spareMagic = 0x55
+	path := imageWith(t, map[int64]byte{0: 0x55})
+	for _, cf := range []*CommonFlags{{Offset: -1}, {Offset: 0}, {Offset: -1, FS: "ext"}} {
+		drv, im, hint, err := Detect(path, cf, []Driver{fat(), d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		im.Close() //nolint:errcheck // test cleanup
+		if drv.Name() != "ext" || hint != "spare-ext" {
+			t.Errorf("%+v: found %s with hint %v", cf, drv.Name(), hint)
+		}
+	}
+	f := fat()
+	f.magic = 0x55
+	drv, im, hint, err := Detect(path, &CommonFlags{Offset: -1}, []Driver{d, f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	im.Close() //nolint:errcheck // test cleanup
+	if drv.Name() != "fat" || hint != "hint-fat" {
+		t.Errorf("found %s with hint %v; want the driver that found a primary header", drv.Name(), hint)
+	}
+}

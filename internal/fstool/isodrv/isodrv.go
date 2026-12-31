@@ -48,7 +48,7 @@ func (d *Driver) ValidateFlags() error {
 // never recovered is the case a rescue map exists for, and reporting it as
 // "this is not an ISO" sends an operator looking for the wrong problem. iso
 // makes that distinction itself with ErrPVDUnrecovered.
-func (d *Driver) Probe(r io.ReadSeeker, off int64) fstool.Verdict {
+func (d *Driver) Probe(r io.ReadSeeker, off, _ int64) fstool.Verdict {
 	ra, ok := r.(io.ReaderAt)
 	if !ok {
 		// An 86F floppy image is decoded track by track, and no ISO 9660 volume
@@ -57,6 +57,8 @@ func (d *Driver) Probe(r io.ReadSeeker, off int64) fstool.Verdict {
 	}
 	rd, err := d.open(io.NewSectionReader(ra, off, math.MaxInt64-off))
 	switch {
+	case err == nil && rd.FromJoliet:
+		return fstool.RecognizedBySpare(rd)
 	case err == nil:
 		return fstool.Recognized(rd)
 	case errors.Is(err, iso.ErrNotISO9660):

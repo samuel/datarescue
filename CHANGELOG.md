@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fstool` recognizes Nintendo Wii disc images from their header and reports
   them as unsupported. Their partitions are AES-encrypted and hold Nintendo's
   FST filesystem, so this is detection only and reading is not supported.
+- `fstool` opens a FAT32 volume from its backup boot sector, an HFS volume from
+  its spare master directory block, and an ISO 9660 disc from its Joliet
+  descriptor when the first copy is lost.
 - `disctool rip` stops cleanly on an interrupt, writing the map and cue sheet
   for the sectors it read.
 
@@ -37,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cuetool export -tracks` exits 3 when a named track does not exist.
 - `cuetool verify -json` has `partial_last_sector`, `missing_sectors` and
   `notes`.
+- `diskimage.Options.Accept` is given the size a volume can cover and returns a
+  `Match`, which ranks a volume known only by a spare header below any other.
+- `mbr.Partitions` returns `ErrChain` with the partitions it found when an
+  extended partition's chain is broken.
 - `extfs.FS.Diagnostics` returns `[]extfs.Diagnostic`.
 
 ### Fixed
@@ -55,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `disctool`: unreadable data sectors before an audio track, and unreadable
   pregap sectors, were recorded as recovered; audio track boundaries in the cue
   sheet were wrong; on macOS a short read counted as a whole sector.
+- ext2/ext3: a backup superblock left by an older filesystem, or belonging to a
+  partition further on, was opened as a volume.
+- `fstool -offset` and `-partition` stopped at the first format that could not be
+  ruled out.
+- A lost extended boot record hid every partition on the disk, and a second
+  extended partition was ignored.
+- Apple partition map: losing the first entry doubled every partition's offset,
+  and an unreadable block 0 made the map unusable.
+- ISO 9660: one unreadable volume descriptor lost the Joliet names after it.
+- FAT: a corrupt boot sector could ask for gigabytes of memory.
 - `fstool verify` did not read resource forks.
 - `fstool`: damage to an Apple partition map was not shown, a partition whose map
   entry was lost was reported as a usage error, and `-fs` hid that a volume
