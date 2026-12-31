@@ -26,7 +26,7 @@ func runSegments(args []string) int {
 			fmt.Printf("%6s  %10s  %12s  %10s  %-8s %s\n",
 				"seg", "file", "stream", "length", "payload", "state")
 			for _, s := range a.Segments() {
-				if damagedOnly && (s.State == qic.SegmentOK || s.State == qic.SegmentTerminator) {
+				if damagedOnly && s.State.Placed() {
 					continue
 				}
 				kind := "compressed"
@@ -103,7 +103,7 @@ func runDecompress(args []string) int {
 
 			fmt.Fprintf(os.Stderr, "%s decompress: wrote %s", tool, humanize.Bytes(d.written))
 			if d.lost > 0 {
-				fmt.Fprintf(os.Stderr, "; %s in %d segment(s) was never recovered, zero-filled and recorded in %s",
+				fmt.Fprintf(os.Stderr, "; %s in %d place(s) was never recovered, zero-filled and recorded in %s",
 					humanize.Bytes(d.filled), d.lost, filepath.Base(mapPath))
 			}
 			fmt.Fprintln(os.Stderr)
@@ -166,10 +166,18 @@ func (d *region) write(w io.Writer) error {
 			if rerr == nil {
 				continue
 			}
-			if err := d.fill(w, &pos, end, "%s", rerr); err != nil {
+			// The failure says where it ends, which can be inside the segment.
+			stop := end
+			var sre *qic.SegmentReadError
+			if errors.As(rerr, &sre) && sre.Length > 0 {
+				stop = min(end, sre.Offset+sre.Length)
+			}
+			if stop <= pos {
+				stop = end
+			}
+			if err := d.fill(w, &pos, stop, "%s", rerr); err != nil {
 				return err
 			}
-			break
 		}
 	}
 	return d.fill(w, &pos, total, "the data region is not accounted for past %d", pos)

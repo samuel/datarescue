@@ -66,7 +66,9 @@ func (a *Archive) closeGaps(f *File, chunks []Chunk, gaps []int, found, between 
 	whole := len(chunks) > 0 && chunks[len(chunks)-1].Last
 	if f.sizeLost {
 		f.Size, f.cut = found+between, !whole
-		a.diags.add(DiagChunkCountMismatch, "%s: its size is unreadable; its chunks hold %d bytes", f.Path, f.Size)
+		if !f.NameLost {
+			a.diags.add(DiagChunkCountMismatch, "%s: its size is unreadable; its chunks hold %d bytes", f.Path, f.Size)
+		}
 		return chunks
 	}
 	missing := f.Size - found

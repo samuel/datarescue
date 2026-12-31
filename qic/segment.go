@@ -24,6 +24,9 @@ const (
 	SegmentTerminator
 	// SegmentLengthUnknown means no later header survived to bound it.
 	SegmentLengthUnknown
+	// SegmentInferred means the segment's header did not place it, but its
+	// contents exactly fill the space between its neighbors.
+	SegmentInferred
 )
 
 func (s SegmentState) String() string {
@@ -38,8 +41,19 @@ func (s SegmentState) String() string {
 		return "terminator"
 	case SegmentLengthUnknown:
 		return "length unknown"
+	case SegmentInferred:
+		return "placed by its contents"
 	}
 	return "unknown"
+}
+
+// Placed reports whether the segment's position and length are known.
+func (s SegmentState) Placed() bool {
+	switch s {
+	case SegmentOK, SegmentTerminator, SegmentInferred:
+		return true
+	}
+	return false
 }
 
 // Segment is one 29696-byte slot of the grid.
@@ -69,6 +83,9 @@ type segIndex struct {
 	dataSegs   int   // how many of segs precede the catalog
 	dataLength int64 // uncompressed bytes the data region yields
 	catalogLen int64 // payload bytes the catalog region holds
+	// exactOnly refuses a segment that does not expand to exactly its length,
+	// for an archive that names another compression algorithm.
+	exactOnly bool
 }
 
 // buildSegIndex reads one segment header per 29696 bytes and turns them into
@@ -127,7 +144,13 @@ func buildSegIndex(r io.ReaderAt, lay layout, v Volume, diag diagFunc) *segIndex
 		seg.Raw = size&rawSegFlag != 0
 		seg.Payload = int64(size & ^uint16(rawSegFlag))
 
-		if seg.Payload == 0 && !seg.Catalog {
+		if seg.Payload == 0 && seg.Catalog {
+			seg.State = SegmentHeaderLost
+			diag(DiagSegmentUnreadable, "the catalog segment %d at 0x%x declares no payload, so its header is taken as damaged", i, off)
+			x.segs = append(x.segs, seg)
+			continue
+		}
+		if seg.Payload == 0 {
 			// The documented end of the data region. Neither real archive
 			// carries one, so it is honored where it appears and not relied
 			// on where it does not — but only where the rest of the header
@@ -135,8 +158,10 @@ func buildSegIndex(r io.ReaderAt, lay layout, v Volume, diag diagFunc) *segIndex
 			// declares no payload too, and taking that for a terminator hands
 			// the zeroed segment the whole remaining span and discards the
 			// readable segment before it.
-			if endsData(cum, prevStart, haveStart, v) {
+			if endsData(cum, prevStart, haveStart, v) && (limit == 0 || cum <= limit) {
 				seg.State = SegmentTerminator
+				seg.Start = cum
+				prevStart, haveStart = cum, true
 				seg.Length = 0
 				x.segs = append(x.segs, seg)
 				terminated = true
@@ -144,7 +169,7 @@ func buildSegIndex(r io.ReaderAt, lay layout, v Volume, diag diagFunc) *segIndex
 			}
 			seg.State = SegmentHeaderLost
 			diag(DiagSegmentUnreadable,
-				"segment %d at 0x%x declares no payload at offset %d, short of the %d bytes of data the volume table records, so its header is taken as damaged rather than as the end of the data",
+				"segment %d at 0x%x declares no payload at offset %d where the volume table records %d bytes of data, so its header is taken as damaged rather than as the end of the data",
 				i, off, cum, v.DataSize)
 			x.segs = append(x.segs, seg)
 			continue
@@ -187,6 +212,7 @@ func buildSegIndex(r io.ReaderAt, lay layout, v Volume, diag diagFunc) *segIndex
 	}
 
 	x.fixLengths(lay, v, terminated, diag)
+	x.inferLost(r, diag)
 	return x
 }
 
@@ -287,11 +313,19 @@ func (x *segIndex) fixLengths(lay layout, v Volume, terminated bool, diag diagFu
 	// The catalog is stored, so its own payload lengths are what it yields and
 	// the running data total ends where the catalog's count begins.
 	for i := x.dataSegs; i < len(x.segs); i++ {
+		if x.segs[i].State == SegmentHeaderLost {
+			// Every catalog segment but the last is full.
+			x.segs[i].Raw = true
+			x.segs[i].Payload = min(segPayload, max(v.DirSize-x.catalogLen, 0))
+		}
 		x.segs[i].Length = x.segs[i].Payload
 		x.catalogLen += x.segs[i].Payload
 	}
 	if x.dataSegs < len(x.segs) {
 		x.dataLength = x.segs[x.dataSegs].Start
+		if !x.segs[x.dataSegs].placed() && v.DataSize > 0 {
+			x.dataLength = v.DataSize
+		}
 		// Every catalog segment's offset continues the same count, so the last
 		// placed data segment's length follows from the first catalog
 		// segment's, and with it the span of any lost segments after it.
@@ -320,6 +354,89 @@ func (x *segIndex) fixLengths(lay layout, v Volume, terminated bool, diag diagFu
 			"a segment terminator ends the data at %d where the volume table records %d",
 			x.dataLength, v.DataSize)
 	}
+}
+
+// inferLost places the data segments whose headers did not. What a run of them
+// expands to, together with the segment before it, has to fill the space up to
+// the next segment that is placed exactly; anything else leaves the run lost.
+func (x *segIndex) inferLost(r io.ReaderAt, diag diagFunc) {
+	for i := 0; i < x.dataSegs; {
+		if x.segs[i].placed() {
+			i++
+			continue
+		}
+		from := i
+		for i < x.dataSegs && !x.segs[i].placed() {
+			i++
+		}
+		if lengths := x.fits(r, from, i); lengths != nil {
+			var pos int64
+			if from > 0 {
+				pos = x.segs[from-1].Start + lengths[0]
+				x.segs[from-1].Length = lengths[0]
+			}
+			for j := from; j < i; j++ {
+				seg := &x.segs[j]
+				if seg.State == SegmentHeaderLost {
+					seg.Payload = segPayload
+				}
+				seg.State = SegmentInferred
+				seg.Start, seg.Length = pos, lengths[j-from+1]
+				pos += seg.Length
+			}
+			diag(DiagSegmentInconsistent,
+				"segments %d to %d have damaged headers and were placed by what they hold, which exactly fills the space up to %d",
+				from, i-1, pos)
+		}
+	}
+}
+
+// fits expands the unplaced segments from..to-1 and the one before them. It
+// returns how much each yields, the one before first, or nil unless they fill
+// the space exactly.
+func (x *segIndex) fits(r io.ReaderAt, from, to int) []int64 {
+	end := x.dataLength
+	if to < x.dataSegs {
+		end = x.segs[to].Start
+	}
+	var pos int64
+	lengths := []int64{0}
+	first := from
+	if from > 0 {
+		pos = x.segs[from-1].Start
+		first, lengths = from-1, nil
+	}
+	if end <= pos || end-pos > int64(to-first)*maxSegmentOutput {
+		return nil
+	}
+	src := make([]byte, segPayload)
+	dst := make([]byte, min(end-pos, maxSegmentOutput))
+	for j := first; j < to; j++ {
+		seg := x.segs[j]
+		n := seg.Payload
+		if !seg.Raw || seg.State == SegmentHeaderLost {
+			if seg.State == SegmentHeaderLost {
+				n = segPayload
+			}
+			if holes := readSectors(r, src[:n], seg.FileOffset+segHeadSize); holes != nil {
+				return nil
+			}
+			got, err := decompress(dst[:min(end-pos, int64(len(dst)))], src[:n])
+			if err != nil {
+				return nil
+			}
+			n = int64(got)
+		}
+		if n <= 0 || n > end-pos {
+			return nil
+		}
+		lengths = append(lengths, n)
+		pos += n
+	}
+	if pos != end {
+		return nil
+	}
+	return lengths
 }
 
 // plainSegIndex synthesizes the index for an uncompressed archive, which has
@@ -383,7 +500,8 @@ func (x *segIndex) intact(off, n int64) bool {
 	}
 	for pos := off; pos < off+n; {
 		i, ok := x.find(pos)
-		if !ok || x.segs[i].State != SegmentOK || x.segs[i].Length <= 0 {
+		if !ok || x.segs[i].Length <= 0 ||
+			x.segs[i].State != SegmentOK && x.segs[i].State != SegmentInferred {
 			return false
 		}
 		pos = x.segs[i].End()

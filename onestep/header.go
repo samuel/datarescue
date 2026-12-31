@@ -80,9 +80,11 @@ func parseHeader(b []byte) (Header, error) {
 // 1899-12-30. The reference documentation never worked this field out, but it
 // reproduces the timestamp in the file's own name to the second.
 func oleTime(days float64) time.Time {
+	// The most days a time.Duration can hold.
+	const maxDays = 106751
 	// Reject a value that is not a date at all rather than returning some
 	// point tens of thousands of years away from a corrupt header.
-	if math.IsNaN(days) || days <= 0 || days > 1e6 {
+	if math.IsNaN(days) || days <= 0 || days > maxDays {
 		return time.Time{}
 	}
 	const secondsPerDay = 24 * 60 * 60

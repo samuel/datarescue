@@ -128,6 +128,9 @@ type File struct {
 	Attributes uint32
 	Status     int
 	Chunks     []Chunk
+	// NameLost marks a file the catalog has data for but no usable row, so its
+	// name is made from its serial and it has no directory or date.
+	NameLost bool
 
 	// sizeLost says the row's size field was unreadable, and Size was worked
 	// out from the chunks. cut says it could not be, so Size counts only what
@@ -316,8 +319,9 @@ func controlCount(t *dbf.Table) (int, error) {
 }
 
 // readCatalog decodes the tables listed in tables, which maps each table to its
-// location. Missing tables are reported; only the file and chunk tables are
-// fatal, since without them there is nothing to restore.
+// location. Missing tables are reported. Only the chunk table is fatal: without
+// it nothing says where any data is, while a file missing from the file table
+// is restored under a made-up name.
 func readCatalog(tables map[tableID]*dbf.Table, diag func(DiagnosticKind, string, ...any)) (*catalog, error) {
 	c := &catalog{}
 	for id := range numTables {
@@ -342,9 +346,6 @@ func readCatalog(tables map[tableID]*dbf.Table, diag func(DiagnosticKind, string
 		case tblSession:
 			c.readSessions(t, diag)
 		}
-	}
-	if _, ok := tables[tblFile]; !ok {
-		return nil, fmt.Errorf("onestep: catalog has no %s table", tblFile)
 	}
 	if _, ok := tables[tblChunk]; !ok {
 		return nil, fmt.Errorf("onestep: catalog has no %s table", tblChunk)

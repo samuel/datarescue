@@ -162,6 +162,10 @@ func buildCatalog(opts Options, dirs []dirRow, dirOf []int, chunks []chunk, sess
 	if opts.EditChunks != nil {
 		chunkTable = opts.EditChunks(chunkTable)
 	}
+	sessionTable := sessionRows(sessions)
+	if opts.EditSessions != nil {
+		sessionTable = opts.EditSessions(sessionTable)
+	}
 	tables := []struct {
 		name string
 		data []byte
@@ -172,7 +176,7 @@ func buildCatalog(opts Options, dirs []dirRow, dirOf []int, chunks []chunk, sess
 		{"IOAARCF.DBF", writeTable(chunkCols, chunkTable)},
 		{"IOJOB.DBF", writeTable(jobCols, jobRows(opts))},
 		{"IOTEXT.DBF", writeTable(textCols, textRows())},
-		{"IOSESS.DBF", writeTable(sessionCols, sessionRows(sessions))},
+		{"IOSESS.DBF", writeTable(sessionCols, sessionTable)},
 	}
 
 	// Each table is followed by its index, which the reader has no use for but

@@ -46,11 +46,7 @@ func (d Diagnostic) String() string { return d.Message }
 // Damage reports whether it is a problem with the medium, as opposed to a
 // remark on how the archive was read.
 func (d Diagnostic) Damage() bool {
-	switch d.Kind {
-	case DiagVariantAssumed, DiagDataScan:
-		return false
-	}
-	return true
+	return d.Kind != DiagDataScan
 }
 
 // diagFunc is how the free functions in this package report a problem, so they

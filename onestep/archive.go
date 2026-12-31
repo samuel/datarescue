@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -47,6 +48,10 @@ type Disk struct {
 	LastChunk  int
 	// Stray marks a disk of another backup, which nothing is read from.
 	Stray bool
+	// HeaderLost marks a disk whose header could not be used. Header.Disk is
+	// then worked out from its contents, or 0 when that failed and nothing is
+	// read from it.
+	HeaderLost bool
 }
 
 // diskFile is one open disk of the set.
@@ -63,6 +68,10 @@ type diskFile struct {
 	excluded bool
 	// stray marks an excluded disk that belongs to another backup.
 	stray bool
+	// headerLost marks a disk whose header is damaged, and numbered that its
+	// place in the set was worked out another way. offsetBad says the header
+	// names a catalog position the image does not have.
+	headerLost, numbered, offsetBad bool
 
 	// expected, firstChunk and lastChunk are filled in once the chunks have
 	// been placed; see Disk for what they mean.
@@ -109,39 +118,34 @@ func OpenSources(srcs []Source) (*Archive, error) {
 		}
 		a.disks = append(a.disks, d)
 	}
-	sort.SliceStable(a.disks, func(i, j int) bool {
-		return a.disks[i].header.Disk < a.disks[j].header.Disk
-	})
+	a.sortDisks()
 
-	catDisk := -1
-	for i, d := range a.disks {
-		if d.header.CatalogOffset == 0 {
-			continue
-		}
-		if catDisk >= 0 {
-			a.diags.add(DiagDiskMismatch, "%s and %s both carry a catalog; using %s",
-				a.disks[catDisk].source.Path, d.source.Path, a.disks[catDisk].source.Path)
-			continue
-		}
-		catDisk = i
-	}
-	if catDisk < 0 {
+	if a.catDisk = a.chooseCatalog(); a.catDisk == nil {
 		return nil, a.failed(errors.New("onestep: none of the given files carries a catalog; the last disk of the set is needed"))
 	}
 
-	a.catDisk = a.disks[catDisk]
 	a.excludeStrays()
-	a.checkSet()
 	if err := a.readCatalogFrom(a.catDisk); err != nil {
 		return nil, a.failed(err)
 	}
 	a.cat.buildPaths(a.diags.add)
+	a.addLostFiles()
 	a.placeChunks()
+	a.numberDisks()
+	a.sortDisks()
+	a.checkSet()
+	a.checkDisks()
 	a.attachChunks()
 	if a.cat.job.HasPassword {
 		a.diags.add(DiagPasswordProtected, "the job records a password; stored data may not be readable")
 	}
 	return a, nil
+}
+
+func (a *Archive) sortDisks() {
+	sort.SliceStable(a.disks, func(i, j int) bool {
+		return a.disks[i].header.Disk < a.disks[j].header.Disk
+	})
 }
 
 // failed closes the set and returns err with everything noticed on the way
@@ -177,10 +181,18 @@ func (a *Archive) openDisk(src Source) (*diskFile, error) {
 		d.r, d.closer = ds.Checked(), ds
 	}
 
+	d.dataLength = max(d.size-HeaderSize, 0)
 	hdr := make([]byte, HeaderSize)
-	if _, err := d.r.ReadAt(hdr, 0); err != nil {
+	_, rerr := d.r.ReadAt(hdr, 0)
+	if rerr != nil && d.size < HeaderSize {
 		d.close() //nolint:errcheck // best-effort cleanup on the error path
-		return nil, fmt.Errorf("onestep: %s: read header: %w", src.Path, err)
+		return nil, fmt.Errorf("onestep: %s: read header: %w", src.Path, rerr)
+	}
+	if rerr != nil || allZero(hdr) {
+		// The rest of the disk can still be used once the catalog says what is
+		// on it.
+		d.headerLost = true
+		return d, nil //nolint:nilerr // a lost header is recorded and worked around, not a failure to open
 	}
 	h, err := parseHeader(hdr)
 	if err != nil {
@@ -188,7 +200,6 @@ func (a *Archive) openDisk(src Source) (*diskFile, error) {
 		return nil, fmt.Errorf("%s: %w", src.Path, err)
 	}
 	d.header = h
-	d.dataLength = d.size - HeaderSize
 	switch {
 	case d.header.CatalogOffset == 0:
 		// A disk before the last carries no catalog, so all of it is data.
@@ -200,10 +211,27 @@ func (a *Archive) openDisk(src Source) (*diskFile, error) {
 			"%s: the catalog should start at %d but the file is %d bytes; treating it as absent",
 			src.Path, d.header.CatalogOffset, d.size)
 		d.header.CatalogOffset = 0
+		d.offsetBad = true
 	default:
-		d.dataLength = d.header.CatalogOffset - HeaderSize
+		d.setCatalog(d.header.CatalogOffset)
 	}
 	return d, nil
+}
+
+// setCatalog records where the disk's catalog begins, which is where its data
+// ends.
+func (d *diskFile) setCatalog(off int64) {
+	d.header.CatalogOffset = off
+	d.dataLength = off - HeaderSize
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // close releases a disk this package opened. A reader the caller supplied is
@@ -239,17 +267,26 @@ func (a *Archive) checkSet() {
 // located by disk number alone, so a disk of another backup would supply its
 // own bytes for this one's files.
 func (a *Archive) excludeStrays() {
-	set := a.catDisk.header
+	from := a.catDisk
+	if from.headerLost {
+		// Any other disk of the set carries the same identity.
+		i := slices.IndexFunc(a.disks, func(d *diskFile) bool { return !d.headerLost })
+		if i < 0 {
+			return
+		}
+		from = a.disks[i]
+	}
+	set := from.header
 	byNumber := make(map[int]*diskFile, len(a.disks))
-	byNumber[set.Disk] = a.catDisk
+	byNumber[set.Disk] = from
 	for _, d := range a.disks {
-		if d == a.catDisk {
+		if d == from || d.headerLost {
 			continue
 		}
 		if !d.header.Created.Equal(set.Created) || d.header.Job != set.Job {
 			d.excluded, d.stray = true, true
-			a.diags.add(DiagDiskMismatch, "%s is job %d of %s, not job %d of %s like the catalog in %s; it is not used, so restore it on its own",
-				d.source.Path, d.header.Job, d.header.Created, set.Job, set.Created, a.catDisk.source.Path)
+			a.diags.add(DiagDiskMismatch, "%s is job %d of %s, not job %d of %s like %s; it is not used, so restore it on its own",
+				d.source.Path, d.header.Job, d.header.Created, set.Job, set.Created, from.source.Path)
 			continue
 		}
 		other, taken := byNumber[d.header.Disk]
@@ -276,6 +313,15 @@ func (a *Archive) excludeStrays() {
 func (a *Archive) readCatalogFrom(d *diskFile) error {
 	tables := make(map[tableID]*dbf.Table, numTables)
 	members, err := readContainer(d.r, d.header.CatalogOffset, d.size)
+	if errors.Is(err, errNotContainer) {
+		// The header may name the wrong place.
+		if off, ok := findContainer(d); ok {
+			a.diags.add(DiagDirectoryUnreadable, "%s: there is no catalog at %d, but searching found one at %d",
+				d.source.Path, d.header.CatalogOffset, off)
+			d.setCatalog(off)
+			members, err = readContainer(d.r, off, d.size)
+		}
+	}
 	switch {
 	case err != nil:
 		a.diags.add(DiagDirectoryUnreadable, "catalog directory at %d unreadable, scanning for tables instead: %s",
@@ -318,10 +364,18 @@ func (a *Archive) readCatalogFrom(d *diskFile) error {
 	return nil
 }
 
-// maxSkippedWindows bounds the windows an unreadable catalog region is reported
-// for. A catalog that was never recovered would report the same thing once per
-// window; a tally after them gives the total.
-const maxSkippedWindows = 10
+// maxSkippedRanges bounds how many unreadable ranges of the catalog are
+// reported one by one; a tally after them gives the total.
+const maxSkippedRanges = 10
+
+// holdsTables reports whether scanning the disk finds the one table a catalog
+// cannot do without.
+func (a *Archive) holdsTables(d *diskFile) bool {
+	probe := Archive{}
+	tables := map[tableID]*dbf.Table{}
+	err := probe.scanTables(d, tables)
+	return err == nil && tables[tblChunk] != nil
+}
 
 // scanTables searches the catalog region for dBase tables, for a backup whose
 // member directory is damaged. Each table is identified by its own field
@@ -337,25 +391,27 @@ func (a *Archive) scanTables(d *diskFile, tables map[tableID]*dbf.Table) error {
 	start := max(d.header.CatalogOffset, HeaderSize)
 	buf := make([]byte, window)
 	var parses, found, skipped int
+	badFrom := int64(-1) // where the unreadable range being crossed began
 	for off := start; off < d.size && len(tables) < int(numTables); {
 		n, err := d.r.ReadAt(buf, off)
 		if n == 0 {
 			if err == nil {
 				break
 			}
-			if off == start {
-				return fmt.Errorf("onestep: scanning for catalog tables at %d: %w", off, err)
-			}
 			// A bad region inside the catalog is what this sweep exists for, so
-			// it is recorded and stepped over rather than ending the search:
-			// the tables past it are still there to be found.
-			if skipped < maxSkippedWindows {
-				a.diags.add(DiagDirectoryScan, "catalog region unreadable at %d, skipping ahead: %s", off, err)
+			// it is recorded and stepped over a sector at a time: the tables
+			// past it are still there to be found.
+			if badFrom < 0 {
+				badFrom = off
+				if skipped < maxSkippedRanges {
+					a.diags.add(DiagDirectoryScan, "catalog region unreadable at %d, skipping ahead: %s", off, err)
+				}
+				skipped++
 			}
-			skipped++
-			off += window
+			off = nextSector(off)
 			continue
 		}
+		badFrom = -1
 		// Sweep the window for a table. The cheap in-buffer test comes first:
 		// a full parse costs several reads and almost no position is a table.
 		advance := int64(n)
@@ -414,8 +470,8 @@ func (a *Archive) scanTables(d *diskFile, tables map[tableID]*dbf.Table) error {
 }
 
 func (a *Archive) scanResult(tables map[tableID]*dbf.Table, found, skipped int) error {
-	if skipped > maxSkippedWindows {
-		a.diags.add(DiagDirectoryScan, "and %d more unreadable window(s) in the catalog region", skipped-maxSkippedWindows)
+	if skipped > maxSkippedRanges {
+		a.diags.add(DiagDirectoryScan, "and %d more unreadable range(s) in the catalog region", skipped-maxSkippedRanges)
 	}
 	if found == 0 && len(tables) == 0 {
 		return errors.New("onestep: no catalog tables found")
@@ -461,7 +517,6 @@ func (a *Archive) placeChunks() {
 				c.Serial, scan[i], d, d)
 		}
 	}
-	a.checkDisks()
 }
 
 // scanDisks numbers the chunks by disk from the offset chain alone, for a
@@ -494,13 +549,17 @@ func scanDisks(order []*Chunk) []int {
 // damaged row that swallowed the whole set would otherwise place every chunk
 // on one disk.
 func (a *Archive) sessionDisks() map[int]int {
-	// A range comes off the medium and is untrusted, so it is clipped to the
-	// serials the chunk table actually holds: a row damaged into
-	// 1..999999999999 would otherwise be expanded one entry at a time, and
-	// every entry past the last chunk maps to nothing anyway.
-	var lastSerial int
+	// Both the ranges and the serials come off the medium, so the chunks are
+	// what is walked and not the numbers a range spans.
+	serials := make([]int, len(a.cat.chunks))
 	for i := range a.cat.chunks {
-		lastSerial = max(lastSerial, a.cat.chunks[i].Serial)
+		serials[i] = a.cat.chunks[i].Serial
+	}
+	slices.Sort(serials)
+	serials = slices.Compact(serials)
+	var lastSerial int
+	if len(serials) > 0 {
+		lastSerial = serials[len(serials)-1]
 	}
 	out := make(map[int]int)
 	for _, s := range a.cat.sessions {
@@ -513,10 +572,18 @@ func (a *Archive) sessionDisks() map[int]int {
 			a.diags.add(DiagSessionMismatch, "the session table puts chunks %d-%d on disk %d, past chunk %d, the last the catalog holds",
 				s.FirstChunk, s.LastChunk, s.Disk, lastSerial)
 		}
-		for n := s.FirstChunk; n <= min(s.LastChunk, lastSerial); n++ {
+		from, _ := slices.BinarySearch(serials, s.FirstChunk)
+		var overlaps bool
+		for _, n := range serials[from:] {
+			if n > s.LastChunk {
+				break
+			}
 			if other, taken := out[n]; taken {
-				a.diags.add(DiagSessionMismatch, "the session table puts chunk %d on both disk %d and disk %d; using disk %d",
-					n, other, s.Disk, other)
+				if !overlaps {
+					a.diags.add(DiagSessionMismatch, "the session table puts chunk %d on both disk %d and disk %d; using disk %d",
+						n, other, s.Disk, other)
+				}
+				overlaps = true
 				continue
 			}
 			out[n] = s.Disk
@@ -625,10 +692,8 @@ func (a *Archive) attachChunks() {
 		byFile[c.File] = append(byFile[c.File], *c)
 	}
 
-	known := make(map[int]bool, len(a.cat.files))
 	for i := range a.cat.files {
 		f := &a.cat.files[i]
-		known[f.Serial] = true
 		chunks := byFile[f.Serial]
 		chunks = a.orderChunks(f, chunks)
 		f.Chunks = chunks
@@ -659,11 +724,6 @@ func (a *Archive) attachChunks() {
 		}
 		if unplaced > 0 {
 			a.diags.add(DiagChunkUnplaced, "%s: %d of %d chunks are not on the disks supplied", f.Path, unplaced, len(chunks))
-		}
-	}
-	for serial := range byFile {
-		if !known[serial] {
-			a.diags.add(DiagChunkCountMismatch, "chunks reference file %d, which the catalog does not list", serial)
 		}
 	}
 }
@@ -707,6 +767,7 @@ func (a *Archive) Disks() []Disk {
 			FirstChunk:         d.firstChunk,
 			LastChunk:          d.lastChunk,
 			Stray:              d.stray,
+			HeaderLost:         d.headerLost,
 		})
 	}
 	return out

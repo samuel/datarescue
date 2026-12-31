@@ -37,7 +37,9 @@ type Reader struct {
 	// where the next segment says the stream resumes.
 	fill *ddrescue.GapLog
 	errs []error
-	err  error // latched
+	// suspect holds the damaged segments already in errs.
+	suspect map[int]bool
+	err     error // latched
 }
 
 // Fill hands the reader a log to record its holes in, switching it from
@@ -63,7 +65,9 @@ func (r *Reader) Fill(l *ddrescue.GapLog) {
 func (a *Archive) OpenFile(f *File) *Reader {
 	f = a.own(f)
 	a.verifyAnchor(f)
-	return &Reader{a: a, file: f}
+	// A copy, since opening another file can move the archive's entry.
+	own := *f
+	return &Reader{a: a, file: &own}
 }
 
 // Open streams the file at the path Files reports.
@@ -129,12 +133,17 @@ func (r *Reader) Read(p []byte) (int, error) {
 		}
 
 		n, err := r.a.data.ReadAt(p, r.file.dataOff+r.off)
+		r.noteSuspects(int64(n))
 		r.off += int64(n)
 		switch {
 		case err == nil, errors.Is(err, io.EOF) && r.off >= r.file.Size:
 			return n, nil
 		}
 		if !r.openHole(err) {
+			if errors.Is(err, io.EOF) {
+				// The data region ends before the file does.
+				err = io.ErrUnexpectedEOF
+			}
 			r.err = &FileReadError{Path: r.file.Path, N: r.off, Err: err}
 			return n, r.err
 		}
@@ -143,6 +152,24 @@ func (r *Reader) Read(p []byte) (int, error) {
 			// next call.
 			return n, nil
 		}
+	}
+}
+
+// noteSuspects records which part of the file came from a segment whose
+// compressed data is damaged, for the n bytes just read. The map cannot say so:
+// the bytes were recovered, and some of them are right.
+func (r *Reader) noteSuspects(n int64) {
+	from := r.file.dataOff + r.off
+	for _, s := range r.a.data.suspects(from, from+n) {
+		if r.suspect[s.segment] {
+			continue
+		}
+		if r.suspect == nil {
+			r.suspect = map[int]bool{}
+		}
+		r.suspect[s.segment] = true
+		r.errs = append(r.errs, fmt.Errorf("qic: %s: bytes %d to %d come from segment %d, whose compressed data is damaged, so they may be wrong",
+			r.file.Path, max(s.from-r.file.dataOff, 0), min(s.to-r.file.dataOff, r.file.Size)-1, s.segment))
 	}
 }
 

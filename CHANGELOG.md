@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ext2/ext3 volumes. `fstool orphans` now also answers for ext2/ext3, and
   `-unallocated` includes inodes marked free.
 - `fstool -names` picks which names an ISO 9660 disc is read with.
+- `1steptool` restores files whose catalog row was lost, as `file-NNNNNNNN.bin`,
+  and uses a disk whose header is damaged.
 - `disctool rip` stops cleanly on an interrupt, writing the map and cue sheet
   for the sectors it read.
 
@@ -48,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Match`, which ranks a volume known only by a spare header below any other.
 - `mbr.Partitions` returns `ErrChain` with the partitions it found when an
   extended partition's chain is broken.
+- `qictool extract` and `verify` report the range of a file that comes from a
+  segment whose compressed data is damaged, and count the file as unsound.
 - `extfs.FS.Diagnostics` returns `[]extfs.Diagnostic`.
 - FAT short names are decoded as code page 437.
 - `fat.Table.Cluster`, `fat.FAT.OpenClusterChain` and `fat.FAT.ChainExtents`
@@ -111,6 +115,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ISO 9660: a lost directory sector hid every directory under it, and an
   unreadable Joliet root lost the disc.
 - ISO 9660: a raw sector missing only its error correction data counted as lost.
+- QIC: an end-of-data segment cost the data segment before it, a file that had
+  lost its end cost the catalog, and one bad sector in the catalog could cost
+  every file. The scan and the rest of the catalog now complete each other.
+- QIC: a damaged segment header cost its segment, and a damaged medium record made
+  a Windows 98 archive read as a Windows 95 one.
+- QIC and 1-Step: one bad sector cost a whole segment or stored chunk.
+- 1-Step: one bad sector in the catalog or in a disk header made the set
+  unopenable, a corrupt catalog offset hid the catalog, and a corrupt chunk serial
+  could hang.
+- 1-Step: a chunk running past the end of a disk's data returned catalog bytes,
+  and a file with no chunk rows read as empty.
 - Corrupt FAT and ext2/ext3 directory and group sizes could ask for gigabytes of
   memory.
 - A ddrescue map listing no blocks is no longer treated as no map.

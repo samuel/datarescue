@@ -1,6 +1,10 @@
 package qic
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+)
 
 // layout is where the two regions of a volume start and how much of the file
 // they cover: where the data begins and where the catalog begins. The format
@@ -30,9 +34,12 @@ type layout struct {
 // segment boundary at all. The segment count has to use the payload size, and
 // the backing off has to use the grid.
 //
+// The file may have lost its end, so the count is checked against where the
+// catalog says it is; see findCatalog.
+//
 // Windows 98 and ME with several volumes state the regions outright, in QFA
 // block numbers counted from 3.
-func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diagFunc) (layout, error) {
+func resolveLayout(r io.ReaderAt, v Volume, volumes int, variant Variant, size int64, diag diagFunc) (layout, error) {
 	lay := layout{
 		headerBytes: int64(volumes) * VTBLSize,
 		compressed:  v.Compressed,
@@ -46,10 +53,7 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 	}
 
 	grid := size - lay.headerBytes
-	lay.segments = int(grid / SegmentSize)
-	if lay.segments == 0 {
-		return lay, errors.New("qic: the file holds no complete segment past its header region")
-	}
+	lay.segments = int((grid + SegmentSize - 1) / SegmentSize)
 	if grid%SegmentSize != 0 {
 		diag(DiagVTBLInconsistent,
 			"the file is %d bytes past its header region, %d short of a whole %d-byte segment, so its last segment is truncated",
@@ -61,7 +65,9 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 			v.Segments[0], v.Segments[1], want, lay.segments)
 	}
 
-	lay.dataStart, lay.end = lay.headerBytes, size
+	// The grid's end, which is past the file's when the last segment is cut.
+	gridEnd := lay.headerBytes + int64(lay.segments)*SegmentSize
+	lay.dataStart, lay.end = lay.headerBytes, gridEnd
 	payload := int64(SegmentSize)
 	if v.Compressed {
 		payload = segPayload
@@ -76,11 +82,14 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 		// Other volumes can follow this one, so its catalog ends where the
 		// directory's own size says.
 		if segs := (v.DirSize + payload - 1) / payload; segs > 0 {
-			lay.end = min(lay.catalogStart+segs*SegmentSize, size)
+			lay.end = min(lay.catalogStart+segs*SegmentSize, gridEnd)
 		}
 	default:
 		segs := (v.DirSize + payload - 1) / payload
-		lay.catalogStart = size - segs*SegmentSize
+		lay.catalogStart = gridEnd - segs*SegmentSize
+		if volumes == 1 {
+			findCatalog(r, v, &lay, diag)
+		}
 	}
 
 	if lay.catalogStart <= lay.dataStart || lay.catalogStart >= size ||
@@ -89,7 +98,7 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 			"a directory of %d bytes puts the catalog at 0x%x, which is not a segment boundary inside the data, so it is taken as the last segment instead",
 			v.DirSize, lay.catalogStart)
 		lay.catalogStart = lay.headerBytes + int64(lay.segments-1)*SegmentSize
-		lay.end = size
+		lay.end = gridEnd
 	}
 	if lay.dataStart < lay.headerBytes || lay.dataStart >= lay.catalogStart ||
 		(lay.dataStart-lay.headerBytes)%SegmentSize != 0 {
@@ -103,4 +112,55 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 	lay.catalogSegs = int((lay.end - lay.catalogStart) / SegmentSize)
 	lay.segments = lay.dataSegments + lay.catalogSegs
 	return lay, nil
+}
+
+// findCatalog checks the catalog's position against what the file holds there,
+// and moves it when the catalog begins somewhere else. The position counted
+// back from the end is wrong once the file has lost whole segments.
+//
+// A compressed archive's first catalog segment is stored and records the size
+// of the data as its offset. An uncompressed one has no segment headers, but
+// its data fills whole segments, so its size says where the catalog begins.
+func findCatalog(r io.ReaderAt, v Volume, lay *layout, diag diagFunc) {
+	if v.DataSize <= 0 {
+		return
+	}
+	var isCatalog func(off int64) bool
+	first := lay.dataStart
+	last := lay.dataStart + int64(lay.segments-1)*SegmentSize
+	if v.Compressed {
+		head := make([]byte, segHeadSize)
+		isCatalog = func(off int64) bool {
+			if _, err := readFull(r, head, off); err != nil {
+				return false
+			}
+			size := binary.LittleEndian.Uint16(head[8:])
+			return int64(binary.LittleEndian.Uint32(head)) == v.DataSize &&
+				size&rawSegFlag != 0 && size != rawSegFlag
+		}
+	} else {
+		first += (v.DataSize + SegmentSize - 1) / SegmentSize * SegmentSize
+		last = min(first, last)
+		head := make([]byte, fix1Size)
+		isCatalog = func(off int64) bool {
+			if _, err := readFull(r, head, off); err != nil {
+				return false
+			}
+			_, ok := plausibleRecord(head)
+			return ok
+		}
+	}
+	if lay.catalogStart > lay.dataStart && isCatalog(lay.catalogStart) {
+		return
+	}
+	for off := first; off <= last; off += SegmentSize {
+		if off <= lay.dataStart || !isCatalog(off) {
+			continue
+		}
+		diag(DiagVTBLInconsistent,
+			"counting back from the end of the file puts the catalog at 0x%x, but it begins at 0x%x, so the file has lost its end",
+			lay.catalogStart, off)
+		lay.catalogStart = off
+		return
+	}
 }

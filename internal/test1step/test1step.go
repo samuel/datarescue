@@ -86,6 +86,8 @@ type Options struct {
 	// fields are in the order the catalog declares them.
 	EditChunks func(rows [][]string) [][]string
 	EditFiles  func(rows [][]string) [][]string
+	// EditSessions does the same for the session table.
+	EditSessions func(rows [][]string) [][]string
 }
 
 // DefaultFiles returns the file set Build uses when none is given. It covers a

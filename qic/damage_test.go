@@ -116,12 +116,12 @@ func TestLatchedRead(t *testing.T) {
 	t.Error("no file was stopped by the corrupt segment")
 }
 
-// TestLostSegmentHeader checks that a segment header which cannot be read
-// leaves a hole of a known size rather than shifting the rest of the archive.
+// TestLostSegmentHeader checks that a segment with neither a usable header nor
+// usable contents leaves a hole of a known size rather than shifting the rest of the archive.
 func TestLostSegmentHeader(t *testing.T) {
 	t.Parallel()
 	files := testqic.DefaultFiles()
-	a, err := open(testqic.Options{Compress: true, Files: files, LostSegmentHeader: 2})
+	a, err := open(testqic.Options{Compress: true, Files: files, LostSegmentHeader: 2, BadSegment: 2})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -411,7 +411,7 @@ func segmentAt(t *testing.T, a *qic.Archive, i int) qic.Segment {
 	return segs[i]
 }
 
-// A segment header that will not read places nothing: it neither bounds itself
+// A segment whose header and first bytes will not read is not placed: it neither bounds itself
 // nor ends the segment before it. The span between the two recorded offsets
 // around it belongs to the readable segment that opens it, whose own stream
 // fills as much of the span as survived. Cutting that segment to a segment's
@@ -422,7 +422,7 @@ func TestUnreadableSegmentHeader(t *testing.T) {
 	const seg = 3
 	opts := testqic.Options{Compress: true, Files: testqic.DefaultFiles()}
 	off := int64(testqic.VTBLSize + seg*testqic.SegmentSize)
-	a := mapped(t, opts, off, 10)
+	a := mapped(t, opts, off, 512)
 
 	lost := segmentAt(t, a, seg)
 	if lost.State != qic.SegmentHeaderLost {
@@ -461,7 +461,7 @@ func TestUnreadableSegmentHeader(t *testing.T) {
 func TestZeroedHeaderIsNotATerminator(t *testing.T) {
 	t.Parallel()
 	const seg = 2
-	a, err := open(testqic.Options{Compress: true, Files: testqic.DefaultFiles(), LostSegmentHeader: seg})
+	a, err := open(testqic.Options{Compress: true, Files: testqic.DefaultFiles(), LostSegmentHeader: seg, BadSegment: seg})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

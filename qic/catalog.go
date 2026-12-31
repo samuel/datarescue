@@ -84,6 +84,8 @@ type record struct {
 	// recLen+2 whenever the record is sound, and is kept separately so a
 	// record can be stepped over even when they disagree.
 	size int
+	// gap says records may be missing right before this one.
+	gap bool
 }
 
 func (r record) isDir() bool   { return r.flag&flagSubdir != 0 }

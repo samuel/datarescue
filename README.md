@@ -737,7 +737,9 @@ software bundled with Zip and Jaz drives wrote on Windows 9x.
 A backup's data runs from the first disk of the set to the last and the catalog
 is written at the end of the last one, so every subcommand takes all the disks
 at once. They may be given in any order and are sorted by the disk number in
-each header; the one carrying the catalog must be among them. Because the
+each header; the one carrying the catalog must be among them. A disk whose
+header is damaged is placed by comparing its data with the catalog, and a
+catalog the header does not lead to is searched for. Because the
 arguments are the disks, paths inside the backup are selected with `-path`
 rather than as trailing arguments.
 
@@ -808,7 +810,11 @@ never supplied — becomes zeros at the size the catalog records for it, with a
 `<name>.map` beside the file saying where. A backup missing a middle disk
 therefore restores at full length with the gaps marked, rather than stopping at
 the first file that needs it. The same goes for a chunk whose row in the catalog
-was lost, whose size follows from the chunks around it.
+was lost, whose size follows from the chunks around it. In a chunk stored
+uncompressed, a bad sector costs only itself.
+
+A file whose own row in the catalog was lost is written as `file-NNNNNNNN.bin`,
+without its directory and date, since its data is still described.
 
 A disk that belongs to another backup is not used: its chunks would be taken for
 this one's. `extract` then restores the backup the catalog describes and exits 3,
@@ -876,7 +882,12 @@ that still disagrees leaves its file's position unresolved, and the file is
 refused rather than read from where the catalog put it. Those inline
 records also carry the path, so a backup whose catalog will not read is still
 recoverable in full by scanning for them, which `-source scan` does on demand
-and which happens by itself when the catalog yields nothing.
+and which happens by itself when any of the catalog was lost. What is left of
+the catalog then supplies the sizes and records the scan could not read.
+
+A segment whose header is damaged is still used when what it holds exactly fills
+the space between its neighbors. An archive that lost its end is read as far as
+it goes: the catalog is looked for where the data ends.
 
 ```bash
 qictool info     backup.qic
@@ -920,8 +931,12 @@ damage to a compressed stream almost always changes its length — and it is
 reported per segment, because a segment no file reads can still be damaged and
 is worth knowing about before the medium is returned to a shelf.
 
-Exit codes: 0 if every file and every segment came back whole, 1 if any file
-stopped part way or any segment did not yield what its offsets account for, 2
+A file with bytes from a segment that fails this is reported as damaged even
+where all its bytes came back, since the stream went wrong somewhere before the
+point where it stopped making sense.
+
+Exit codes: 0 if every file and every segment came back whole, 1 if any file is
+damaged or any segment did not yield what its offsets account for, 2
 for a bad command line, 3 if the archive could not be opened at all.
 
 #### qictool extract
@@ -950,7 +965,13 @@ record of them. Where the length is not known — a segment with no later header
 to bound it, or a file whose position in the archive was lost — the read stops
 instead, and the file is kept at the length that actually came back.
 
-Either way the command exits 1 — the archive was damaged, not the run — and the
+A bad sector in a stored segment costs only itself, and one in a compressed
+segment costs the rest of that segment. Where a segment read but its compressed
+data is damaged, the bytes before the failure are kept and the map calls them
+recovered, but some may be wrong, so the report names the range and counts the
+file as not what the medium records.
+
+In every case the command exits 1 — the archive was damaged, not the run — and the
 file is listed in the report, which an archive carries as its
 `datarescue-report.txt` member.
 

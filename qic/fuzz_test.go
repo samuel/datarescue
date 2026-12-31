@@ -81,7 +81,7 @@ func FuzzCatalog(f *testing.F) {
 			return
 		}
 		cr := &catalogRegion{data: data}
-		files, _, end := decodeCatalog(cr, VariantWin95, "C:", func(DiagnosticKind, string, ...any) {})
+		files, _, end, _ := decodeCatalog(cr, VariantWin95, "C:", func(DiagnosticKind, string, ...any) {})
 		if end < 0 {
 			t.Fatalf("the records account for a negative %d bytes", end)
 		}

@@ -50,7 +50,8 @@ var (
 	ErrNoSuchVolume = errors.New("qic: no such volume")
 )
 
-// Archive is an opened archive.
+// Archive is an opened archive. It is not safe for concurrent use: opening a
+// file can move the ones after it.
 type Archive struct {
 	diags diagnostics
 
@@ -108,8 +109,15 @@ func (a *Archive) open() error {
 	a.volumes, a.mdid = vols, mdid
 
 	variant := VariantWin95
-	if mdid != nil {
+	switch {
+	case mdid != nil:
 		variant = VariantWin98
+	case (a.size-int64(len(vols))*VTBLSize)%SegmentSize == VTBLSize:
+		// Everything past the header region is whole segments, so one record
+		// too many is an MDID that did not read.
+		variant = VariantWin98
+		a.diags.add(DiagVariantAssumed,
+			"there is no readable medium record, but the file's size leaves room for one, so it is read as a Windows 98 archive")
 	}
 	for i := range a.volumes {
 		a.volumes[i].Variant = variant
@@ -126,17 +134,18 @@ func (a *Archive) open() error {
 
 	if v.Compressed && v.Algorithm != 1 {
 		a.diags.add(DiagUnknownCompression,
-			"the volume is compressed with algorithm %d where only QIC-122 is known, so its segments are read as stored",
+			"the volume is compressed with algorithm %d where only QIC-122 is known, so a segment is used only where it expands as QIC-122 to exactly its length",
 			v.Algorithm)
 	}
 	if v.Flags&volSpansMedia != 0 {
 		a.diags.add(DiagSpansCartridges,
 			"the volume spans several cartridges; only the part in this file can be recovered, since the catalog does not say which cartridge holds what")
 	}
-	if a.lay, err = resolveLayout(v, len(a.volumes), variant, a.size, a.diags.add); err != nil {
+	if a.lay, err = resolveLayout(a.r, v, len(a.volumes), variant, a.size, a.diags.add); err != nil {
 		return err
 	}
 	a.index = buildSegIndex(a.r, a.lay, v, a.diags.add)
+	a.index.exactOnly = v.Compressed && v.Algorithm != 1
 	a.data = newDataStream(a.r, a.index, a.diags.add)
 
 	a.driveLetter = v.Drive
@@ -152,12 +161,18 @@ func (a *Archive) open() error {
 // loadFiles fills the file list, from the catalog where it can be read and by
 // scanning the data region where it cannot. The fallback matters because the
 // data region repeats every record inline together with its path, so a backup
-// whose catalog is gone is still recoverable in full.
+// whose catalog is gone is still recoverable in full. A catalog with a hole
+// needs it too: every offset after the hole counts on the records in it.
 func (a *Archive) loadFiles(v Volume) {
+	var partial []File // from a catalog that did not read in full
 	if a.opts.Mode != ModeScan {
 		cr, err := loadCatalogRegion(a.r, a.index, v.DirSize, a.diags.add)
 		if err == nil {
-			a.files, a.driveLetter, a.catEnd = decodeCatalog(cr, a.lay.variant, v.Drive, a.diags.add)
+			var broken bool
+			a.files, a.driveLetter, a.catEnd, broken = decodeCatalog(cr, a.lay.variant, v.Drive, a.diags.add)
+			if broken && a.opts.Mode == ModeAuto {
+				a.files, partial = nil, a.files
+			}
 		} else {
 			a.diags.add(DiagCatalogUnreadable, "the catalog could not be read: %v", err)
 		}
@@ -169,12 +184,21 @@ func (a *Archive) loadFiles(v Volume) {
 		if a.opts.Mode == ModeCatalog {
 			return
 		}
-		a.diags.add(DiagCatalogUnreadable, "the catalog yielded no file, so the data region was scanned for records instead")
+		if len(partial) > 0 {
+			a.diags.add(DiagCatalogUnreadable, "part of the catalog was lost, so the data region was scanned for records and what is left of the catalog fills in the rest")
+		} else {
+			a.diags.add(DiagCatalogUnreadable, "the catalog yielded no file, so the data region was scanned for records instead")
+		}
 	}
 	files, err := a.scanData()
 	if err != nil {
 		a.diags.add(DiagScanIncomplete, "the data region could not be scanned: %v", err)
+		a.files = partial
+		a.numberFiles()
 		return
+	}
+	if len(partial) > 0 {
+		files = mergeScan(partial, files, a.driveLetter, a.index.dataLength)
 	}
 	a.files, a.scanned = files, true
 	a.numberFiles()

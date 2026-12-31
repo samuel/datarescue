@@ -283,6 +283,7 @@ func (a *Archive) scanData() ([]File, error) {
 			Path:       joinPath(a.driveLetter, f.rec.path, f.rec.name),
 			recOff:     f.off,
 			dataOff:    -1,
+			pathLen:    f.rec.pathLen,
 			checked:    anchorOK,
 		}
 		if i == 0 && f.rec.flag&flagRoot != 0 {

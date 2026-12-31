@@ -135,7 +135,7 @@ func runInfo(args []string) int {
 			fmt.Printf("Job:          %d\n", j.Number)
 			fmt.Printf("Description:  %s\n", j.Description)
 			fmt.Printf("Created:      %s\n", stamp(j.Created))
-			if i := slices.IndexFunc(disks, func(d onestep.Disk) bool { return !d.Stray }); i >= 0 {
+			if i := slices.IndexFunc(disks, func(d onestep.Disk) bool { return !d.Stray && !d.HeaderLost }); i >= 0 {
 				// The header's timestamp is the set identity: every disk of one
 				// backup carries it, so it is what sorts a directory of images
 				// into sets.
@@ -155,6 +155,12 @@ func runInfo(args []string) int {
 					fmt.Printf(", catalog at 0x%x", d.Header.CatalogOffset)
 				}
 				fmt.Println()
+				switch {
+				case d.HeaderLost && d.Header.Disk == 0:
+					fmt.Printf("     header damaged; not used\n")
+				case d.HeaderLost:
+					fmt.Printf("     header damaged; the disk number was worked out from the catalog\n")
+				}
 				if d.FirstChunk > 0 {
 					fmt.Printf("     chunks %d-%d\n", d.FirstChunk, d.LastChunk)
 				}

@@ -47,7 +47,14 @@ type File struct {
 	intact  bool
 	// cut says the file's end is unknown and Size stops short of it.
 	cut bool
+
+	pathLen int   // the parent path length the record declares
+	span    int64 // bytes of the data region the record and its file take
+	// gap says catalog records may be missing right before this one.
+	gap bool
 }
+
+func (f *File) dirLast() bool { return f.Flags&flagDirLast != 0 }
 
 // anchorState tracks whether the accumulated offset has been checked against
 // the record the data region repeats there.
@@ -104,15 +111,15 @@ func loadCatalogRegion(r io.ReaderAt, x *segIndex, dirSize int64, diag diagFunc)
 			off += segHeadSize
 		}
 		buf := make([]byte, seg.Payload)
-		if _, err := readFull(r, buf, off); err != nil {
+		for _, h := range readSectors(r, buf, off) {
 			diag(DiagCatalogUnreadable,
-				"the catalog segment %d at 0x%x could not be read, losing %d bytes of directory: %v",
-				i, off, seg.Payload, err)
-			cr.holes = append(cr.holes, byteRange{Offset: int64(len(cr.data)), Length: seg.Payload})
-			cr.data = append(cr.data, make([]byte, seg.Payload)...)
-			continue
+				"%d bytes of the catalog at 0x%x could not be read: %v", h.length, off+h.off, h.err)
+			cr.holes = append(cr.holes, byteRange{Offset: int64(len(cr.data)) + h.off, Length: h.length})
 		}
 		cr.data = append(cr.data, buf...)
+	}
+	if missing := dirSize - int64(len(cr.data)); missing > 0 {
+		cr.holes = append(cr.holes, byteRange{Offset: int64(len(cr.data)), Length: missing})
 	}
 
 	// The last catalog segment is padded out to the grid, so the directory
@@ -141,11 +148,12 @@ func (cr *catalogRegion) lost(off, n int64) bool {
 }
 
 // decodeCatalog parses the catalog into files, rebuilds the tree and works out
-// where each file's data sits.
-func decodeCatalog(cr *catalogRegion, v Variant, drive string, diag diagFunc) ([]File, string, int64) {
-	recs := parseRecords(cr, diag)
+// where each file's data sits. broken says some of the catalog's records were
+// lost to bytes that did not read.
+func decodeCatalog(cr *catalogRegion, v Variant, drive string, diag diagFunc) (files []File, driveLetter string, end int64, broken bool) {
+	recs, broken := parseRecords(cr, diag)
 	if len(recs) == 0 {
-		return nil, drive, 0
+		return nil, drive, 0, broken
 	}
 	if drive == "" {
 		// Windows 95 puts the drive nowhere in the volume table and names the
@@ -153,7 +161,7 @@ func decodeCatalog(cr *catalogRegion, v Variant, drive string, diag diagFunc) ([
 		drive = driveFromRoot(recs[0].name)
 	}
 	paths := buildTree(recs, diag)
-	files := make([]File, 0, len(recs))
+	files = make([]File, 0, len(recs))
 	for i, r := range recs {
 		f := File{
 			Name:       r.name,
@@ -169,6 +177,8 @@ func decodeCatalog(cr *catalogRegion, v Variant, drive string, diag diagFunc) ([
 			components: paths[i],
 			Depth:      len(paths[i]) + 1,
 			dataOff:    -1,
+			pathLen:    r.pathLen,
+			gap:        r.gap,
 		}
 		// The root is the volume, not a directory inside it. Windows 95 names
 		// it after the source drive and Windows 98 leaves it blank.
@@ -183,7 +193,7 @@ func decodeCatalog(cr *catalogRegion, v Variant, drive string, diag diagFunc) ([
 		}
 		files = append(files, f)
 	}
-	return files, drive, accumulate(files, recs, v)
+	return files, drive, accumulate(files, recs, v), broken
 }
 
 // driveFromRoot picks the drive letter out of the root record's name.
@@ -200,14 +210,18 @@ func driveFromRoot(name string) string {
 }
 
 // parseRecords walks the catalog, resynchronizing past a record whose fields
-// disagree rather than giving up on everything after it.
-func parseRecords(cr *catalogRegion, diag diagFunc) []record {
+// disagree rather than giving up on everything after it. broken says that bytes
+// that did not read were among the records.
+func parseRecords(cr *catalogRegion, diag diagFunc) (recs []record, broken bool) {
 	var (
-		recs []record
-		off  int
+		off      int
+		gap, end bool
 	)
 	for off+fix1Size <= len(cr.data) {
 		r, err := parseRecord(cr.data[off:], false)
+		if err == nil && cr.lost(int64(off), fix1Size) {
+			err = errors.New("part of it did not read")
+		}
 		if err != nil {
 			next, ok := resync(cr.data, off)
 			if !ok {
@@ -221,12 +235,17 @@ func parseRecords(cr *catalogRegion, diag diagFunc) []record {
 			diag(DiagRecordResync,
 				"the catalog record at byte %d could not be decoded; %d bytes were skipped to the next sound record",
 				off, next-off)
+			broken = broken || cr.lost(int64(off), int64(next-off))
+			gap = true
 			off = next
 			continue
 		}
+		broken = broken || cr.lost(int64(off), int64(r.size))
+		r.gap, gap = gap, false
 		recs = append(recs, r)
 		off += r.size
 		if r.dirEnd() {
+			end = true
 			if off < len(cr.data) && !allZero(cr.data[off:]) {
 				diag(DiagTreeBroken,
 					"the catalog marks its end at byte %d with %d bytes still to come",
@@ -239,7 +258,7 @@ func parseRecords(cr *catalogRegion, diag diagFunc) []record {
 			break
 		}
 	}
-	return recs
+	return recs, broken || !end && cr.lost(int64(off), maxCatalogBytes)
 }
 
 // resync scans for the next position where a record and the one after it both
@@ -370,6 +389,7 @@ func accumulate(files []File, recs []record, v Variant) int64 {
 		if dataStart >= 0 {
 			files[i].dataOff = pos + dataStart
 		}
+		files[i].span = next
 		pos += next
 	}
 	// Where the offsets run out, which a sound archive puts exactly at the size

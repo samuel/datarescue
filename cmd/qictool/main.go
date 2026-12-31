@@ -270,7 +270,7 @@ func tally(a *qic.Archive) (files, dirs, damaged int, total int64) {
 func badSegments(a *qic.Archive) []int {
 	var out []int
 	for _, s := range a.Segments() {
-		if s.State != qic.SegmentOK && s.State != qic.SegmentTerminator {
+		if !s.State.Placed() {
 			out = append(out, s.Index)
 		}
 	}

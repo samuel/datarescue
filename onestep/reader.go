@@ -56,8 +56,10 @@ type Reader struct {
 	// rather than a guess and the chunk after it still lands at the offset the
 	// file gives it.
 	fill *ddrescue.GapLog
-	errs []error
-	err  error
+	// ended says the chunks past the file's end have been looked at.
+	ended bool
+	errs  []error
+	err   error
 }
 
 // Fill gives the reader a log to record its holes in, switching it from
@@ -118,10 +120,8 @@ func (r *Reader) Read(p []byte) (int, error) {
 		}
 		if r.src == nil {
 			if r.index >= len(r.file.Chunks) {
-				if total > 0 {
-					return total, nil
-				}
-				return 0, io.EOF
+				r.err = fmt.Errorf("onestep: the catalog records no data for the last %d bytes of the file", remain)
+				return total, r.err
 			}
 			if err := r.openChunk(&r.file.Chunks[r.index]); err != nil {
 				r.err = err
@@ -154,6 +154,8 @@ func (r *Reader) Read(p []byte) (int, error) {
 			// just as it delivers the last byte has lost nothing: some writers
 			// left the final block marker off the stream.
 			r.finishChunk()
+		case r.fillSector(err):
+			// The hole ends at the next sector, where the chunk's data goes on.
 		case r.fillChunk(err):
 			// The rest of the chunk is a hole; the loop reads it back as zeros.
 		default:
@@ -177,6 +179,10 @@ func (r *Reader) Read(p []byte) (int, error) {
 // rather than written past the end of the file, where the map beside it
 // describes nothing.
 func (r *Reader) finishTail() {
+	if r.ended {
+		return
+	}
+	r.ended = true
 	past := func(c *Chunk, n int64) {
 		r.errs = append(r.errs, fmt.Errorf("onestep: chunk %d holds %d bytes past the %d the file records",
 			c.Serial, n, r.file.Size))
@@ -222,6 +228,27 @@ func (r *Reader) fillChunk(cause error) bool {
 	r.filled = true
 	r.closeChunk()
 	r.src = io.LimitReader(zeroes{}, hole)
+	return true
+}
+
+// fillSector turns the rest of a sector that would not read into zeros and
+// carries on after it. Only a stored chunk can be picked up again part way.
+func (r *Reader) fillSector(cause error) bool {
+	c := r.chunk
+	if c.Level != LevelStored || c.diskIdx < 0 || !r.fill.Filling() || errors.Is(cause, io.ErrUnexpectedEOF) {
+		return false
+	}
+	pos := c.Offset + r.read
+	end := c.Offset + min(c.CompSize, c.OrigSize)
+	hole := min(nextSector(pos), end) - pos
+	if hole <= 0 {
+		return false
+	}
+	r.fill.Add(r.off, hole, cause)
+	r.filled = true
+	src := r.a.chunkReader(c)
+	src.skip(r.read + hole)
+	r.src = io.LimitReader(io.MultiReader(io.LimitReader(zeroes{}, hole), src), c.OrigSize-r.read)
 	return true
 }
 
@@ -273,7 +300,7 @@ func (r *Reader) openChunk(c *Chunk) error {
 		// wrapper, and no trailing checksum. The catalog's size is the
 		// authority on how much a chunk holds, so the output is bounded by it
 		// rather than by where the stream claims to end.
-		fr := flate.NewReader(src)
+		fr := inflate(src)
 		r.closer = fr
 		r.src = io.LimitReader(fr, c.OrigSize)
 	default:
@@ -288,6 +315,8 @@ func (r *Reader) openChunk(c *Chunk) error {
 	}
 	return nil
 }
+
+func inflate(r io.Reader) io.ReadCloser { return flate.NewReader(r) }
 
 // finishChunk checks a completed chunk and moves on to the next.
 //
@@ -353,9 +382,20 @@ type chunkReader struct {
 	remain int64
 }
 
-func (a *Archive) chunkReader(c *Chunk) io.Reader {
+// Nothing is read past the end of the disk's data, where the catalog begins on
+// the disk carrying it.
+func (a *Archive) chunkReader(c *Chunk) *chunkReader {
 	d := a.disks[c.diskIdx]
-	return &chunkReader{r: d.r, path: d.source.Path, off: c.Offset, remain: c.CompSize}
+	return &chunkReader{
+		r: d.r, path: d.source.Path, off: c.Offset,
+		remain: min(c.CompSize, HeaderSize+d.dataLength-c.Offset),
+	}
+}
+
+// skip moves past the next n bytes.
+func (s *chunkReader) skip(n int64) {
+	s.off += n
+	s.remain -= n
 }
 
 func (s *chunkReader) Read(p []byte) (int, error) {

@@ -17,6 +17,7 @@ const (
 	DiagDiskMissing         DiagnosticKind = "disk_missing"
 	DiagDiskSlack           DiagnosticKind = "disk_slack"
 	DiagDiskTruncated       DiagnosticKind = "disk_truncated"
+	DiagHeaderLost          DiagnosticKind = "header_lost"
 	DiagSessionMismatch     DiagnosticKind = "session_mismatch"
 	DiagOffsetChainBroken   DiagnosticKind = "offset_chain_broken"
 	DiagChunkUnplaced       DiagnosticKind = "chunk_unplaced"

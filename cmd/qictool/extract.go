@@ -98,12 +98,25 @@ func runExtract(args []string) int {
 				// distance to where the next segment says the stream resumes —
 				// measured, not guessed — and the file after the damage is
 				// unaffected either way.
-				run.Write(outsink.Entry{Path: f.Path, ModTime: f.Modified}, f.Size,
+				var r *qic.Reader
+				_, outcome := run.Write(outsink.Entry{Path: f.Path, ModTime: f.Modified}, f.Size,
 					func(l *ddrescue.GapLog) (io.Reader, error) {
-						r := a.OpenFile(f)
+						r = a.OpenFile(f)
 						r.Fill(l)
 						return r, nil
 					})
+				// Bytes from a segment whose compressed data is damaged may be
+				// wrong. The map calls them recovered, since most of them can
+				// be right, so the report has to name them. The reader is nil
+				// where the sink refused the file.
+				if r != nil && len(r.Errors()) > 0 {
+					for _, e := range r.Errors() {
+						run.Note(f.Path, "%s", e)
+					}
+					if outcome == extractrun.Whole || outcome == extractrun.Filled {
+						run.Reclassify(outcome, extractrun.Unsound)
+					}
+				}
 				extractrun.Diagnostics(run, a.Diagnostics(), diagKind)
 			}
 			return run.Finish([]string{a.Source().Path})
@@ -141,6 +154,9 @@ func runVerify(args []string) int {
 				case c.Bytes == 0:
 					unreachable++
 					fmt.Printf("lost %s\n", f.Path)
+				case c.Bytes == f.Size:
+					bad++
+					fmt.Printf("bad  %s: some of its bytes may be wrong\n", f.Path)
 				default:
 					bad++
 					fmt.Printf("part %s: %s of %s\n", f.Path, humanize.Bytes(c.Bytes), humanize.Bytes(f.Size))
@@ -157,7 +173,7 @@ func runVerify(args []string) int {
 			short := shortSegments(a)
 
 			fmt.Printf("\nchecked %d file(s), %s\n", checked, humanize.Bytes(bytes))
-			fmt.Printf("%d whole, %d stopped part way, %d unreachable\n", checked-bad-unreachable, bad, unreachable)
+			fmt.Printf("%d whole, %d damaged, %d unreachable\n", checked-bad-unreachable, bad, unreachable)
 			fmt.Printf("%d of %d data segment(s) did not yield what their offsets account for\n", len(short), a.DataSegments())
 			if len(short) > 0 {
 				fmt.Printf("  %s\n", summarize(short))
@@ -190,16 +206,17 @@ func runVerify(args []string) int {
 // format makes possible and the reference implementation has no equivalent of.
 func shortSegments(a *qic.Archive) []int {
 	var out []int
-	buf := make([]byte, 1)
+	buf := make([]byte, chunkSize)
 	r := a.DataReaderAt()
 	for _, s := range a.Segments()[:a.DataSegments()] {
 		if s.Length <= 0 {
 			continue
 		}
-		// Reading the segment's last byte forces the whole segment through the
-		// decompressor and reports a stream that ends early.
-		if _, err := r.ReadAt(buf, s.End()-1); err != nil {
-			out = append(out, s.Index)
+		for pos := s.Start; pos < s.End(); pos += chunkSize {
+			if _, err := r.ReadAt(buf[:min(s.End()-pos, chunkSize)], pos); err != nil {
+				out = append(out, s.Index)
+				break
+			}
 		}
 	}
 	return out
