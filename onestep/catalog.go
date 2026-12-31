@@ -1,7 +1,9 @@
 package onestep
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +89,13 @@ type Chunk struct {
 	// Last marks the final chunk of its file.
 	Last bool
 
+	// Missing marks a stand-in for chunks the catalog has no usable row for.
+	// OrigSize is how much of the file they held, or -1 when that cannot be
+	// worked out.
+	Missing bool
+
+	// lost says the row did not give a usable location for the chunk's data.
+	lost bool
 	// diskIdx indexes Archive.disks, or is -1 when no supplied disk holds this
 	// chunk's bytes.
 	diskIdx int
@@ -120,6 +129,11 @@ type File struct {
 	Status     int
 	Chunks     []Chunk
 
+	// sizeLost says the row's size field was unreadable, and Size was worked
+	// out from the chunks. cut says it could not be, so Size counts only what
+	// was found and the file may be longer.
+	sizeLost, cut bool
+
 	// dirSer is the directory table row the file sits in, kept so Path can be
 	// built after the whole directory table is read.
 	dirSer int
@@ -132,6 +146,9 @@ func (f *File) Recoverable() bool {
 		// A file with no chunks has nothing to read, which is correct only
 		// when the file is empty.
 		return f.Size == 0
+	}
+	if f.cut {
+		return false
 	}
 	for _, c := range f.Chunks {
 		if c.diskIdx < 0 && !c.Empty() {
@@ -337,6 +354,7 @@ func readCatalog(tables map[tableID]*dbf.Table, diag func(DiagnosticKind, string
 
 func (c *catalog) readDisks(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	rows(t, tblDisk, diag, func(r dbf.Record) error {
+		n := numbers{r: r}
 		serial, err := r.Int("SERIAL")
 		if err != nil {
 			return err
@@ -348,22 +366,23 @@ func (c *catalog) readDisks(t *dbf.Table, diag func(DiagnosticKind, string, ...a
 			Serial:   int(serial),
 			Label:    label,
 			Letter:   letter,
-			Used:     pair64(r, "USED_HI", "USED_LO"),
-			Free:     pair64(r, "FREE_HI", "FREE_LO"),
+			Used:     n.pair("USED_HI", "USED_LO"),
+			Free:     n.pair("FREE_HI", "FREE_LO"),
 			Modified: parseStamp(stamp),
 		})
-		return nil
+		return n.err()
 	})
 }
 
 func (c *catalog) readDirs(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	rows(t, tblDir, diag, func(r dbf.Record) error {
+		n := numbers{r: r}
 		serial, err := r.Int("SERIAL")
 		if err != nil {
 			return err
 		}
-		diskSer, _ := r.Int("DISKSER")
-		parent, _ := r.Int("DIRSER")
+		diskSer := n.get("DISKSER")
+		parent := n.get("DIRSER")
 		name, _ := r.String("NAME")
 		c.dirs = append(c.dirs, dirRow{
 			serial:   int(serial),
@@ -372,75 +391,97 @@ func (c *catalog) readDirs(t *dbf.Table, diag func(DiagnosticKind, string, ...an
 			name:     name,
 			nameSeen: name != "",
 		})
-		return nil
+		return n.err()
 	})
 }
 
 func (c *catalog) readFiles(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	rows(t, tblFile, diag, func(r dbf.Record) error {
+		n := numbers{r: r}
 		serial, err := r.Int("SERIAL")
 		if err != nil {
 			return err
 		}
 		name, _ := r.String("NAME")
 		stamp, _ := r.String("DATETIME")
-		dirSer, _ := r.Int("DIRSER")
-		attrib, _ := r.Int("ATTRIB")
-		status, _ := r.Int("STATUS")
+		dirSer := n.get("DIRSER")
+		attrib := n.get("ATTRIB")
+		status := n.get("STATUS")
 		c.files = append(c.files, File{
 			Serial:     int(serial),
 			Name:       name,
-			Size:       pair64(r, "SIZE_HI", "SIZE_LO"),
+			Size:       n.pair("SIZE_HI", "SIZE_LO"),
 			Modified:   parseStamp(stamp),
 			Attributes: uint32(attrib), //nolint:gosec // a DOS attribute word is 16 bits
 			Status:     int(status),
 			dirSer:     int(dirSer),
+			sizeLost:   n.failed("SIZE_HI", "SIZE_LO"),
 		})
-		return nil
+		return n.err()
 	})
 }
 
+// seqLost is the Sequence of a chunk whose row has no readable one. Real ones
+// count from 1.
+const seqLost = 0
+
 func (c *catalog) readChunks(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	rows(t, tblChunk, diag, func(r dbf.Record) error {
+		n := numbers{r: r}
 		serial, err := r.Int("SERIAL")
 		if err != nil {
 			return err
 		}
-		file, _ := r.Int("ORGSER")
-		seq, _ := r.Int("SEQUENCE")
-		orig, _ := r.Int("ORGSIZE")
-		comp, _ := r.Int("COMPSIZE")
-		sum, _ := r.Int("CHK_SUM")
-		level, _ := r.Int("COMP_LVL")
-		last, _ := r.Int("IS_LAST")
+		file := n.get("ORGSER")
+		seq := n.get("SEQUENCE")
+		orig := n.get("ORGSIZE")
+		comp := n.get("COMPSIZE")
+		sum := n.get("CHK_SUM")
+		level := n.get("COMP_LVL")
+		last := n.get("IS_LAST")
+		offset := n.pair("OFFS_HI", "OFFS_LO")
+		if n.failed("ORGSER", "ORGSIZE") || orig < 0 {
+			// The chunk cannot be put in a file, or would shift what follows it
+			// there. Without the row it is a gap in its file's sequence.
+			return cmp.Or(n.err(), fmt.Errorf("chunk %d has a size of %d", serial, orig))
+		}
+		if n.failed("SEQUENCE") {
+			seq = seqLost
+		}
+		lost := n.failed("COMPSIZE", "COMP_LVL", "OFFS_HI", "OFFS_LO")
+		if lost && orig > 0 {
+			level = LevelStored // 0 would say the chunk is empty
+		}
 		c.chunks = append(c.chunks, Chunk{
 			Serial:   int(serial),
 			File:     int(file),
 			Sequence: int(seq),
 			OrigSize: orig,
 			CompSize: comp,
-			Offset:   pair64(r, "OFFS_HI", "OFFS_LO"),
+			Offset:   offset,
 			Checksum: uint32(int32(sum)), //nolint:gosec // stored as a signed decimal; the bits are the checksum
 			Level:    int(level),
 			Last:     last != 0,
+			lost:     lost,
 			diskIdx:  -1,
 		})
-		return nil
+		return n.err()
 	})
 }
 
 func (c *catalog) readJob(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	var found bool
 	rows(t, tblJob, diag, func(r dbf.Record) error {
+		n := numbers{r: r}
 		if found {
 			diag(DiagTableDamaged, "%s holds more than one job record; using the first", tblJob)
 			return nil
 		}
 		found = true
-		number, _ := r.Int("JOBNUM")
-		disks, _ := r.Int("NUMDISKS")
-		compressed, _ := r.Int("ISCOMP")
-		password, _ := r.Int("HASPSW")
+		number := n.get("JOBNUM")
+		disks := n.get("NUMDISKS")
+		compressed := n.get("ISCOMP")
+		password := n.get("HASPSW")
 		stamp, _ := r.String("CUSTDATE")
 		descr, _ := r.String("DESCR")
 		c.job = Job{
@@ -451,7 +492,7 @@ func (c *catalog) readJob(t *dbf.Table, diag func(DiagnosticKind, string, ...any
 			Created:     parseStamp(stamp),
 			Description: descr,
 		}
-		return nil
+		return n.err()
 	})
 	if !found {
 		diag(DiagTableMissing, "%s holds no job record", tblJob)
@@ -460,21 +501,23 @@ func (c *catalog) readJob(t *dbf.Table, diag func(DiagnosticKind, string, ...any
 
 func (c *catalog) readSelections(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	rows(t, tblText, diag, func(r dbf.Record) error {
-		kind, _ := r.Int("DATATYPE")
+		n := numbers{r: r}
+		kind := n.get("DATATYPE")
 		text, _ := r.String("DATATEXT")
 		if text == "" {
-			return nil
+			return n.err()
 		}
 		c.selections = append(c.selections, Selection{Path: text, IsFile: kind == 2})
-		return nil
+		return n.err()
 	})
 }
 
 func (c *catalog) readSessions(t *dbf.Table, diag func(DiagnosticKind, string, ...any)) {
 	rows(t, tblSession, diag, func(r dbf.Record) error {
-		disk, _ := r.Int("DISKNUM")
-		from, _ := r.Int("SESSFROM")
-		to, _ := r.Int("SESSTO")
+		n := numbers{r: r}
+		disk := n.get("DISKNUM")
+		from := n.get("SESSFROM")
+		to := n.get("SESSTO")
 		stamp, _ := r.String("SESSDATE")
 		c.sessions = append(c.sessions, Session{
 			Disk:       int(disk),
@@ -482,20 +525,47 @@ func (c *catalog) readSessions(t *dbf.Table, diag func(DiagnosticKind, string, .
 			LastChunk:  int(to),
 			Date:       parseStamp(stamp),
 		})
-		return nil
+		return n.err()
 	})
 }
 
-// pair64 joins a value split across a high and a low field. Every such pair in
+// numbers reads a row's numeric fields, remembering the ones that hold no
+// number. They read as 0, which is a meaningful value for most of them, so err
+// has to be reported for the row.
+type numbers struct {
+	r   dbf.Record
+	bad []string
+}
+
+func (n *numbers) get(name string) int64 {
+	v, err := n.r.Int(name)
+	if err != nil {
+		n.bad = append(n.bad, name)
+	}
+	return v
+}
+
+// pair joins a value split across a high and a low field. Every such pair in
 // the samples has a zero high half, but the fields exist because the format
 // allows a file larger than 4 GiB.
-func pair64(r dbf.Record, hi, lo string) int64 {
-	h, _ := r.Int(hi)
-	l, _ := r.Int(lo)
+func (n *numbers) pair(hi, lo string) int64 {
+	h, l := n.get(hi), n.get(lo)
 	if h == 0 {
 		return l
 	}
 	return h<<32 | l&0xffffffff
+}
+
+// failed reports whether any of the fields held no number.
+func (n *numbers) failed(names ...string) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return slices.Contains(n.bad, name) })
+}
+
+func (n *numbers) err() error {
+	if len(n.bad) == 0 {
+		return nil
+	}
+	return fmt.Errorf("no readable number in %s", strings.Join(n.bad, ", "))
 }
 
 // parseStamp decodes the catalog's 14-character timestamps. They carry no zone,

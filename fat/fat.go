@@ -552,7 +552,7 @@ func Open(r io.ReadSeeker, offset int64) (*FAT, error) {
 	if bs.BIOSParameterBlock.SectorsPerFAT == 0 {
 		// FAT32: extended BPB has SectorsPerFAT at boot sector offset 0x24 and RootClus at 0x2C.
 		fat32SPF := binary.LittleEndian.Uint32(rawBS[0x24:0x28])
-		f.RootCluster = binary.LittleEndian.Uint32(rawBS[0x2C:0x30])
+		f.RootCluster = binary.LittleEndian.Uint32(rawBS[0x2C:0x30]) & fat32ClusterMask
 		if f.RootCluster == 0 {
 			f.diag(DiagRootClusterZero, "fat: FAT32 boot sector declares no root cluster (RootCluster = 0)")
 		}
@@ -799,7 +799,7 @@ func (f *FAT) ReadFATTable(index int) (Table, error) {
 		nEntries := len(data) / 4
 		table.Entries = make([]TableEntry, nEntries)
 		for n := range nEntries {
-			e := binary.LittleEndian.Uint32(data[n*4:n*4+4]) & 0x0FFFFFFF
+			e := binary.LittleEndian.Uint32(data[n*4:n*4+4]) & fat32ClusterMask
 			if e >= 0x0FFFFFF0 {
 				table.Entries[n] = TableEntry(e | 0xF0000000)
 			} else {
@@ -868,6 +868,10 @@ func (f *FAT) DataClusters() int64 {
 	}
 	return f.dataRegionBytes() / int64(f.ClusterSize)
 }
+
+// fat32ClusterMask keeps the 28 bits of a FAT32 cluster number. The top four
+// are reserved and can hold anything.
+const fat32ClusterMask = 0x0FFFFFFF
 
 // lastDataCluster is the highest cluster number the data region holds, or
 // MaxInt64 when nothing bounds the table's own extent. Once the data region's
@@ -1480,6 +1484,7 @@ func (f *FAT) processRawDirectory(rawDir []RawDirectoryEntry, lost []ByteRange, 
 			firstCluster := uint32(e.FirstCluster)
 			if f.Type == TypeFAT32 {
 				firstCluster |= uint32(e.FirstClusterHigh) << 16
+				firstCluster &= fat32ClusterMask
 			}
 			// CreatedTime10MS counts 10ms units up to 199, so values over 99 carry
 			// an extra whole second.
@@ -1714,6 +1719,12 @@ func (f *FAT) OpenContiguousChain(startCluster, count uint32, size int64) (*Read
 	}
 	if count == 0 {
 		return nil, errors.New("fat: count must be greater than zero")
+	}
+	// A run that only ends past the volume is allowed: the image may be
+	// truncated, and the read delivers what is there before it fails.
+	if last := f.lastDataCluster(); int64(startCluster) > last || int64(startCluster)+int64(count)-1 > fat32ClusterMask {
+		return nil, fmt.Errorf("fat: %d contiguous clusters from %d do not fit a volume whose last cluster is %d",
+			count, startCluster, last)
 	}
 	clusters := make([]uint32, count)
 	for i := range count {

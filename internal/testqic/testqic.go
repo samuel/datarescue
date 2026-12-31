@@ -203,6 +203,34 @@ func Build(opts Options) []byte {
 	return out
 }
 
+// BuildVolumes assembles one Windows 98 archive holding a volume per file set:
+// the volume table records and the MDID first, then each volume's data and
+// catalog in turn. No real archive with several volumes has been seen, so this
+// follows the format's documentation: a record's QFA start and end blocks,
+// counted from 3, are where its data and its directory begin.
+func BuildVolumes(opts Options, sets ...[]File) []byte {
+	opts.Variant = Win98
+	var head, body []byte
+	block := 3
+	for _, files := range sets {
+		order := emitOrder(buildTree(files))
+		data, catalog := buildData(order, opts), buildCatalog(order, opts)
+		dataSegs := segmentize(data, opts, len(catalog))
+		catSegs := storedSegments(catalog, int64(len(data)), opts.Compress)
+		segments := (len(dataSegs) + len(catSegs)) / SegmentSize
+
+		v := vtbl(opts, int64(len(data)), int64(len(catalog)), segments)
+		binary.LittleEndian.PutUint16(v[4:], uint16(block&0xffff))
+		binary.LittleEndian.PutUint16(v[6:], uint16((block+segments-1)&0xffff))
+		binary.LittleEndian.PutUint32(v[76:], uint32(block&0xffff))
+		binary.LittleEndian.PutUint32(v[80:], uint32((block+len(dataSegs)/SegmentSize)&0xffff))
+		head = append(head, v...)
+		body = append(append(body, dataSegs...), catSegs...)
+		block += segments
+	}
+	return append(append(head, mdid()...), body...)
+}
+
 // Write puts an archive in dir and returns its path.
 func Write(dir string, opts Options) (string, error) {
 	path := filepath.Join(dir, "backup.qic")

@@ -75,9 +75,15 @@ func OpenSource(path string, opts Options) (*Source, error) {
 		f.Close() //nolint:errcheck // best-effort cleanup on the error path
 		return nil, fmt.Errorf("ddrescue: %w", err)
 	}
+	if mapPath != "" && len(blocks) == 0 && info.Size() > 0 {
+		// A map that lists nothing marks nothing recovered. Stating that as a
+		// block keeps it distinct from having no map at all, for every caller
+		// that tells the two apart by whether there are blocks.
+		blocks = []Block{{Size: info.Size(), Status: BlockStatusNonTried}}
+	}
 	s := &Source{Path: path, MapPath: mapPath, Blocks: blocks, Size: info.Size(), f: f}
 	if mapPath != "" {
-		s.checked = NewReader(f, blocks)
+		s.checked = newReader(f, nil, blocks)
 	}
 	return s, nil
 }

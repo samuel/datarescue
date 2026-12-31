@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"samuelks.com/datarescue/internal/subcmd"
+	"samuelks.com/datarescue/internal/xio"
 )
 
 // Output formats, as spelled on the command line.
@@ -27,10 +28,10 @@ const (
 	FormatTGZ = "tgz"
 )
 
-// ErrDuplicate reports two image paths that sanitize to one archive member
-// name. A member cannot be overwritten in place the way a file can, so the
-// second one is refused rather than written twice.
-var ErrDuplicate = errors.New("duplicate archive member")
+// ErrDuplicate reports two entries that would be written under one name: image
+// paths that sanitize to the same one, or that a filesystem ignoring case does
+// not tell apart. The second is refused, since writing it would lose the first.
+var ErrDuplicate = errors.New("another entry was already written as")
 
 // Entry describes one recovered file about to be written.
 type Entry struct {
@@ -90,17 +91,20 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 // tool can report them as usage errors. Errors from NewDir and NewArchiveFile
 // come from the filesystem and remain failures of the run. This function is
 // the only place that can tell the two apart.
-func (f *Flags) Open() (Sink, error) {
+//
+// inputs are the files the run reads from. No output may overwrite one, with or
+// without -f.
+func (f *Flags) Open(inputs ...string) (Sink, error) {
 	switch f.format() {
 	case FormatDir:
 		if f.Out == "-" {
 			return nil, subcmd.Usage(errors.New(`-o - needs an archive format, not "dir"`))
 		}
-		return NewDir(f.Out, f.Force, f.Times)
+		return NewDir(f.Out, f.Force, f.Times, inputs...)
 	case FormatZip:
-		return f.openArchive(FormatZip)
+		return f.openArchive(FormatZip, inputs)
 	case FormatTGZ:
-		return f.openArchive(FormatTGZ)
+		return f.openArchive(FormatTGZ, inputs)
 	}
 	return nil, subcmd.Usage(fmt.Errorf(`unknown output format %q; want "dir", "zip" or "tgz"`, f.Format))
 }
@@ -115,11 +119,18 @@ func (f *Flags) format() string {
 
 // openArchive builds an archive sink over the file at the -o path. The default
 // "." is a directory, so it cannot stand in for an archive filename.
-func (f *Flags) openArchive(format string) (Sink, error) {
+func (f *Flags) openArchive(format string, inputs []string) (Sink, error) {
 	if f.Out == "." || f.Out == "" {
 		return nil, subcmd.Usage(fmt.Errorf("-format %s needs an archive file named with -o", format))
 	}
-	return NewArchiveFile(format, f.Out, f.Force, f.Times)
+	a, err := NewArchiveFile(format, f.Out, f.Force, f.Times, inputs...)
+	switch {
+	case errors.Is(err, xio.ErrIsInput):
+		return nil, subcmd.Usage(err)
+	case err != nil:
+		return nil, err
+	}
+	return a, nil
 }
 
 // Log writes the messages an extract command produces to stderr and keeps them,

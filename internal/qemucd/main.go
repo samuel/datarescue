@@ -68,7 +68,7 @@ func run() error {
 	qemuTest := flag.String("qemu-test", "qemu-test", "path to the qemu-test binary")
 	arch := flag.String("arch", "amd64", "guest architecture")
 	only := flag.String("run", "", "run only the scenarios matching this regular expression")
-	verbose := flag.Bool("v", false, "pass -v and -test.v through to qemu-test")
+	verbose := flag.Bool("v", false, "pass -v through to qemu-test and to go test")
 	keep := flag.Bool("keep", false, "pass -keep through to qemu-test, keeping its temp dir")
 	flag.Parse()
 
@@ -126,7 +126,7 @@ func run() error {
 }
 
 func scenarioArgs(sc scenario, arch, isoPath, configPath string, verbose, keep bool) []string {
-	args := []string{"-arch", arch}
+	args := []string{"test", "-arch", arch}
 	for _, m := range modules {
 		args = append(args, "-module", m)
 	}
@@ -149,10 +149,16 @@ func scenarioArgs(sc scenario, arch, isoPath, configPath string, verbose, keep b
 		args = append(args, "-qemu.arg", "-cdrom "+isoPath)
 	}
 	if verbose {
-		args = append(args, "-v", "-test.v")
+		args = append(args, "-v")
 	}
 	if keep {
 		args = append(args, "-keep")
+	}
+	// What follows "--" goes to go test. The guest is outside its test cache, and
+	// so is the disc image, so a cached result says nothing.
+	args = append(args, "--", "-count=1")
+	if verbose {
+		args = append(args, "-v")
 	}
 	return append(args, sc.pkg)
 }

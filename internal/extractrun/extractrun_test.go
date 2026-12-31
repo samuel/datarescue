@@ -230,3 +230,17 @@ func TestRequireSelection(t *testing.T) {
 		}
 	}
 }
+
+// A hole in a file says it came back at full length with zeros in it. One that
+// also ended early did not, and must not be counted that way.
+func TestFilledAndCutShortIsPartial(t *testing.T) {
+	s := newSink()
+	r := New("tool", "extract", s)
+	data := bytes.Repeat([]byte("datarescue"), 100)
+	_, got := r.Write(outsink.Entry{Path: "short.bin"}, int64(len(data))*2, func(l *ddrescue.GapLog) (io.Reader, error) {
+		return &reader{data: data, stop: 400, fill: l}, nil
+	})
+	if got != Partial {
+		t.Errorf("outcome = %d; want Partial", got)
+	}
+}

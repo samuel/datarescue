@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -129,11 +130,11 @@ func runInfo(args []string) int {
 			fmt.Printf("Job:          %d\n", j.Number)
 			fmt.Printf("Description:  %s\n", j.Description)
 			fmt.Printf("Created:      %s\n", stamp(j.Created))
-			if len(disks) > 0 {
+			if i := slices.IndexFunc(disks, func(d onestep.Disk) bool { return !d.Stray }); i >= 0 {
 				// The header's timestamp is the set identity: every disk of one
 				// backup carries it, so it is what sorts a directory of images
 				// into sets.
-				fmt.Printf("Set:          %s\n", stamp(disks[0].Header.Created))
+				fmt.Printf("Set:          %s\n", stamp(disks[i].Header.Created))
 			}
 			fmt.Printf("Disks in set: %d\n", j.Disks)
 			fmt.Printf("Compressed:   %s\n", yesNo(j.Compressed))

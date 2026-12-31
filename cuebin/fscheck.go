@@ -281,6 +281,9 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 				continue
 			}
 			for _, rg := range ranges {
+				if rg.Outside {
+					continue // reported through the volume's diagnostics
+				}
 				// The volume's own base is already in ImageOffset, so an extent
 				// inside a partition that does not begin on a sector boundary
 				// lands in the sector that really holds it.

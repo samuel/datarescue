@@ -63,7 +63,7 @@ func runExtract(args []string) int {
 	}
 	return withArchive("extract", "Restores files to a directory or an archive.", setup,
 		func(a *qic.Archive, _ []string) int {
-			sink, err := flags.Open()
+			sink, err := flags.Open(a.Source().Path, a.Source().Map)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s extract: %s\n", tool, err)
 				return subcmd.ExitFor(err)

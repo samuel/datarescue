@@ -32,8 +32,7 @@ func (f isoFS) lookup(op, name string) (DirEntry, error) {
 	}
 	e, err := f.r.Lookup(name)
 	if err != nil {
-		var pe *fs.PathError
-		if errors.As(err, &pe) {
+		if pe, ok := errors.AsType[*fs.PathError](err); ok {
 			err = pe.Err
 		}
 		return DirEntry{}, &fs.PathError{Op: op, Path: name, Err: err}

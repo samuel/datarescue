@@ -2,6 +2,7 @@ package cuebin
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -350,5 +351,41 @@ func TestWriterTrackModeFromSectorHeader(t *testing.T) {
 				t.Errorf("cue does not name the track %s:\n%s", tc.want, cue)
 			}
 		})
+	}
+}
+
+// Audio sectors carry no sync pattern, so its absence says nothing about where
+// one audio track's pregap starts. In a data track, a damaged sector without
+// one is not the pregap either while data follows it.
+func TestDetectPregapOnlyWhereSyncEnds(t *testing.T) {
+	t.Parallel()
+	toc := cdrom.TOC{FirstTrack: 1, LastTrack: 3, LeadOutLBA: 30, Tracks: []cdrom.Track{
+		{Number: 1, Type: cdrom.TrackTypeData, StartLBA: 0},
+		{Number: 2, Type: cdrom.TrackTypeAudio, StartLBA: 10},
+		{Number: 3, Type: cdrom.TrackTypeAudio, StartLBA: 20},
+	}}
+	stem := filepath.Join(t.TempDir(), "disc")
+	w, err := NewWriter(stem, toc, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for lba := range int64(30) {
+		sec := make([]byte, cdrom.RawSectorSize)
+		if lba < 8 && lba != 3 {
+			sec = rawSector(1)
+		}
+		if err := w.WriteRawSector(lba, sec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cue, err := os.ReadFile(stem + ".cue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(cue), "INDEX 00"); got != 1 || !strings.Contains(string(cue), "INDEX 00 00:00:08") {
+		t.Errorf("cue sheet:\n%s\nwant one INDEX 00, at sector 8", cue)
 	}
 }

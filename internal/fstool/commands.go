@@ -387,7 +387,7 @@ func Extract(c *Context, xf *ExtractFlags) int {
 		c.Errorf("%s", err)
 		return subcmd.ExitFor(err)
 	}
-	sink, err := xf.Dest.Open()
+	sink, err := xf.Dest.Open(c.Path, c.Image.MapPath)
 	if err != nil {
 		c.Errorf("%s", err)
 		return subcmd.ExitFor(err)
@@ -515,15 +515,26 @@ func writeEntry(c *Context, run *extractrun.Run, xf *ExtractFlags, dn derivedNam
 	// write failure is a separate run error, reported on its own.
 	collision := dn[n.data()]
 	dn.claim(n)
+	var guess string
 	_, outcome := run.Write(n.entry(n.data(), e.ModTime), e.Size,
 		func(l *ddrescue.GapLog) (io.Reader, error) {
 			r, err := c.Volume.Open(e)
 			if err != nil {
 				return nil, err
 			}
+			if g, ok := r.(Guesser); ok {
+				guess = g.Guess()
+			}
 			r.Fill(l)
 			return r, nil
 		})
+	if guess != "" && outcome != extractrun.Failed {
+		run.Note(n.src, "%s", guess)
+		if outcome == extractrun.Whole {
+			run.Reclassify(extractrun.Whole, extractrun.Unsound)
+			outcome = extractrun.Unsound
+		}
+	}
 	// The tool caused the collision, so the message says how to avoid it.
 	if outcome == extractrun.Failed && collision {
 		run.Note(n.src, "%s is a name derived from what the volume records a file holds; -ext=false writes the volume's own names",

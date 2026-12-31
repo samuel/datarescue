@@ -1,17 +1,22 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"samuelks.com/datarescue/cdrom"
 	"samuelks.com/datarescue/cuebin"
+	"samuelks.com/datarescue/ddrescue"
 	"samuelks.com/datarescue/internal/humanize"
 	"samuelks.com/datarescue/internal/subcmd"
+	"samuelks.com/datarescue/internal/xio"
 	"samuelks.com/datarescue/iso"
 )
 
@@ -71,6 +76,13 @@ func runRip(args []string) int {
 		return subcmd.ExitUsage
 	}
 
+	for _, out := range []string{outputPath, cuebin.Stem(outputPath) + ".bin"} {
+		if err := xio.CheckInputs(out, []string{devicePath}); err != nil {
+			fmt.Fprintf(os.Stderr, "disctool rip: %s\n", err)
+			return subcmd.ExitUsage
+		}
+	}
+
 	dev, toc, err := openDisc(devicePath)
 	if err != nil {
 		log.Printf("rip: %v", err)
@@ -99,13 +111,19 @@ func runRip(args []string) int {
 		return subcmd.ExitFailure
 	}
 
+	// An interrupt ends the rip loop instead of the process, so the map and the
+	// cue sheet for what was read are still written. A second one kills it.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
 	var st subcmd.Status
 	switch useFormat {
 	case "iso":
 		//nolint:gosec // -session was range-checked against maxTrackNumber above
-		st, err = ripISO(dev, toc, outputPath, uint8(*session), *retries, !*noMap, *force, *verbose, *cookedFallback)
+		st, err = ripISO(ctx, dev, toc, outputPath, uint8(*session), *retries, !*noMap, *force, *verbose, *cookedFallback)
 	default: // cuebin; the format was validated above
-		st, err = ripCueBin(dev, toc, outputPath, *retries, !*noMap, *force, *verbose)
+		st, err = ripCueBin(ctx, dev, toc, outputPath, *retries, !*noMap, *force, *verbose)
 	}
 	if err != nil {
 		log.Printf("rip: %v", err)
@@ -114,7 +132,7 @@ func runRip(args []string) int {
 	return st.Code()
 }
 
-func ripISO(dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8, retries int, writeMap, force, verbose, cookedFallback bool) (st subcmd.Status, err error) {
+func ripISO(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8, retries int, writeMap, force, verbose, cookedFallback bool) (st subcmd.Status, err error) {
 	if toc.HasAudio() {
 		log.Printf("warning: disc has audio tracks; they will be skipped in ISO output")
 	}
@@ -187,9 +205,21 @@ func ripISO(dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8
 	log.Printf("ripping LBA %d–%d (%d sectors, %.1f MB) to %s",
 		startLBA, endLBA, total, humanize.MB(total*cdrom.DataSectorSize), outputPath)
 
+	// Settled before the rip starts, like the image and its main map.
+	cookedPath := outputPath + ".cooked.map"
+	if _, err := os.Lstat(cookedPath); err == nil && !force {
+		return st, fmt.Errorf("%s: %w (use -f to overwrite)", cookedPath, xio.ErrExists)
+	}
 	w, err := iso.NewWriter(outputPath, force)
 	if err != nil {
 		return st, err
+	}
+	if ddrescue.IsOwnMap(cookedPath) {
+		// It describes the image just replaced, and this rip may not write one.
+		if err := os.Remove(cookedPath); err != nil {
+			_ = w.Close() // nothing has been written yet
+			return st, fmt.Errorf("removing the stale map: %w", err)
+		}
 	}
 	// The map records which sectors are real and which are zero fill. A rip that
 	// dies at 90% without one leaves data that cannot be interpreted, so it is
@@ -211,7 +241,7 @@ func ripISO(dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8
 		if cookedOnly {
 			return
 		}
-		if err := w.WriteCookedMap(outputPath + ".cooked.map"); err != nil {
+		if err := w.WriteCookedMap(cookedPath); err != nil {
 			log.Printf("write cooked map: %v", err)
 			st.Failed()
 		}
@@ -228,6 +258,10 @@ func ripISO(dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8
 	var badCount, fallbackCount int64
 	start := time.Now()
 	for lba := startLBA; lba < endLBA; lba++ {
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "\n")
+			return st, errors.Join(errInterrupted(lba-startLBA, total), w.Close())
+		}
 		outLBA := lba - startLBA // ISO is zero-based
 		data, viaFallback, err := sr.read(lba)
 		switch {
@@ -268,6 +302,11 @@ func ripISO(dev cdrom.Device, toc cdrom.TOC, outputPath string, sessionNum uint8
 	}
 
 	return st, w.Close()
+}
+
+// errInterrupted is why a rip stopped before the end of the disc.
+func errInterrupted(done, total int64) error {
+	return fmt.Errorf("interrupted after %d of %d sectors", done, total)
 }
 
 // sectorReader is one rip's read policy: which device, whether the low-level
@@ -312,7 +351,7 @@ func (r sectorReader) read(lba int64) ([]byte, bool, error) {
 	return fbData, true, nil
 }
 
-func ripCueBin(dev cdrom.Device, toc cdrom.TOC, outputPath string, retries int, writeMap, force, verbose bool) (st subcmd.Status, err error) {
+func ripCueBin(ctx context.Context, dev cdrom.Device, toc cdrom.TOC, outputPath string, retries int, writeMap, force, verbose bool) (st subcmd.Status, err error) {
 	stem := cuebin.Stem(outputPath)
 
 	var startLBA, endLBA int64
@@ -346,6 +385,10 @@ func ripCueBin(dev cdrom.Device, toc cdrom.TOC, outputPath string, retries int, 
 	var badCount, pregapCount int64
 	start := time.Now()
 	for lba := startLBA; lba < endLBA; lba++ {
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "\n")
+			return st, errors.Join(errInterrupted(lba-startLBA, total), w.Close())
+		}
 		trackType := toc.TrackTypeAt(lba)
 		readRaw := func(lba int64) ([]byte, error) { return dev.ReadRawSector(lba, trackType) }
 		data, readErr := readWithRetry(readRaw, lba, retries)
@@ -355,8 +398,7 @@ func ripCueBin(dev cdrom.Device, toc cdrom.TOC, outputPath string, retries int, 
 		case readErr == nil:
 			writeErr = w.WriteRawSector(lba, data)
 		case trackType == cdrom.TrackTypeData && toc.InPregap(lba):
-			// A pregap that will not read as data may still read as audio. If
-			// neither works, zero-fill without marking it bad.
+			// A pregap that will not read as data may still read as audio.
 			readAudio := func(lba int64) ([]byte, error) { return dev.ReadRawSector(lba, cdrom.TrackTypeAudio) }
 			audioData, audioErr := readWithRetry(readAudio, lba, retries)
 			if audioErr == nil {
@@ -368,6 +410,7 @@ func ripCueBin(dev cdrom.Device, toc cdrom.TOC, outputPath string, retries int, 
 				if verbose {
 					log.Printf("pregap sector LBA %d: unreadable in both modes", lba)
 				}
+				badCount++
 				pregapCount++
 				writeErr = w.WritePregapSector(lba)
 			}
@@ -389,7 +432,7 @@ func ripCueBin(dev cdrom.Device, toc cdrom.TOC, outputPath string, retries int, 
 	if badCount > 0 {
 		st.Degraded()
 	}
-	log.Printf("done: %d sectors, %d bad, %d pregap", total, badCount, pregapCount)
+	log.Printf("done: %d sectors, %d bad, %d of them in a pregap", total, badCount, pregapCount)
 
 	return st, w.Close()
 }

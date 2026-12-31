@@ -3,6 +3,7 @@ package ddrescue
 import (
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -13,10 +14,26 @@ import (
 // field is a single status character, not a size. ddrescue's own parser
 // requires that shape: "ddrescue -m" rejects the whole map if the field holds a
 // number.
-const mapHeader = "# Mapfile. Created by datarescue.\n" +
+const mapHeader = ownMapLine + "\n" +
 	"# Command line: datarescue\n" +
 	"0x00000000     +               1\n" +
 	"#      Start        Size  Status\n"
+
+// ownMapLine is the first line of every map this toolkit writes.
+const ownMapLine = "# Mapfile. Created by datarescue."
+
+// IsOwnMap reports whether the file at path is a map this toolkit wrote, as
+// opposed to one from ddrescue itself or a file that only has the name of one.
+func IsOwnMap(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close() //nolint:errcheck // read-only
+	head := make([]byte, len(ownMapLine))
+	_, err = io.ReadFull(f, head)
+	return err == nil && string(head) == ownMapLine
+}
 
 // MapBuilder accumulates per-sector read results into the coalesced byte ranges
 // a ddrescue map file records. Sectors are recorded in increasing order and

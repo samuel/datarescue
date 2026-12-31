@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -179,7 +181,7 @@ func TestRipISOClean(t *testing.T) {
 	dev := isoDisc()
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
-	if _, err := ripISO(dev, dev.toc, out, 0, 3, true, false, false, false); err != nil {
+	if _, err := ripISO(t.Context(), dev, dev.toc, out, 0, 3, true, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -206,7 +208,7 @@ func TestRipISOZeroFillsBadSectors(t *testing.T) {
 	dev.markBad(12, modeCooked)
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
-	if _, err := ripISO(dev, dev.toc, out, 0, 2, true, false, false, false); err != nil {
+	if _, err := ripISO(t.Context(), dev, dev.toc, out, 0, 2, true, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -283,7 +285,7 @@ func TestRipISOSessionSelection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dev := sessionDisc()
 			out := filepath.Join(t.TempDir(), "disc.iso")
-			if _, err := ripISO(dev, dev.toc, out, tc.session, 1, false, false, false, false); err != nil {
+			if _, err := ripISO(t.Context(), dev, dev.toc, out, tc.session, 1, false, false, false, false); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(out)
@@ -312,10 +314,10 @@ func TestRipISONoDataTracks(t *testing.T) {
 		Tracks: []cdrom.Track{{Number: 1, Session: 1, Type: cdrom.TrackTypeAudio}},
 	})
 	out := filepath.Join(t.TempDir(), "disc.iso")
-	if _, err := ripISO(dev, dev.toc, out, 0, 1, false, false, false, false); err == nil {
+	if _, err := ripISO(t.Context(), dev, dev.toc, out, 0, 1, false, false, false, false); err == nil {
 		t.Error("ripISO succeeded on an audio-only disc; want an error")
 	}
-	if _, err := ripISO(dev, dev.toc, out, 2, 1, false, false, false, false); err == nil {
+	if _, err := ripISO(t.Context(), dev, dev.toc, out, 2, 1, false, false, false, false); err == nil {
 		t.Error("ripISO succeeded for a session with no data tracks; want an error")
 	}
 }
@@ -347,7 +349,7 @@ func TestRipCueBinMixedMode(t *testing.T) {
 	dev := mixedDisc()
 	stem := filepath.Join(t.TempDir(), "disc")
 
-	if _, err := ripCueBin(dev, dev.toc, stem+".bin", 2, true, false, false); err != nil {
+	if _, err := ripCueBin(t.Context(), dev, dev.toc, stem+".bin", 2, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -415,16 +417,16 @@ func TestRipCueBinMixedMode(t *testing.T) {
 	}
 }
 
-func TestRipCueBinUnreadablePregapIsNotBad(t *testing.T) {
+func TestRipCueBinUnreadablePregapIsRecorded(t *testing.T) {
 	dev := mixedDisc()
-	// A pregap sector that reads in neither mode is expected, not damage: some
-	// drives will not return the pregap at all.
+	// A pregap sector that reads in neither mode is written as zeros like any
+	// other, so the map has to say so.
 	dev.markBad(200, modeRawData, modeRawAudio)
 	// A sector inside the data track proper is real damage.
 	dev.markBad(50, modeRawData, modeRawAudio)
 	stem := filepath.Join(t.TempDir(), "disc")
 
-	if _, err := ripCueBin(dev, dev.toc, stem+".bin", 2, true, false, false); err != nil {
+	if _, err := ripCueBin(t.Context(), dev, dev.toc, stem+".bin", 2, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -439,18 +441,16 @@ func TestRipCueBinUnreadablePregapIsNotBad(t *testing.T) {
 		}
 	}
 
-	// Only the damaged sector is bad; the missing pregap is recorded finished,
-	// so a later verify does not report the disc as damaged where it is not.
 	gotBad := badRanges(readMap(t, stem+".bin.map"), cdrom.RawSectorSize)
-	if len(gotBad) != 1 || gotBad[0] != [2]int64{50, 1} {
-		t.Errorf("map bad ranges = %v; want just sector 50", gotBad)
+	if !slices.Equal(gotBad, [][2]int64{{50, 1}, {200, 1}}) {
+		t.Errorf("map bad ranges = %v; want sectors 50 and 200", gotBad)
 	}
 }
 
 func TestRipCueBinNoTracks(t *testing.T) {
 	dev := newFakeDevice(cdrom.TOC{LeadOutLBA: 100})
 	stem := filepath.Join(t.TempDir(), "disc")
-	if _, err := ripCueBin(dev, dev.toc, stem+".bin", 1, false, false, false); err == nil {
+	if _, err := ripCueBin(t.Context(), dev, dev.toc, stem+".bin", 1, false, false, false); err == nil {
 		t.Error("ripCueBin succeeded on a disc with no tracks; want an error")
 	}
 }
@@ -873,7 +873,7 @@ func TestRipISONonCDWithoutBlockReadSupportFails(t *testing.T) {
 				dev := newFakeDevice(medium.toc)
 				out := filepath.Join(t.TempDir(), "disc.iso")
 
-				_, err := ripISO(dev, dev.toc, out, 0, 1, false, false, false, flag.cookedFallback)
+				_, err := ripISO(t.Context(), dev, dev.toc, out, 0, 1, false, false, false, flag.cookedFallback)
 				if err == nil {
 					t.Fatal("ripISO succeeded on non-CD media with no block-read support; want an error")
 				}
@@ -895,7 +895,7 @@ func TestRipISOCookedFallbackNoEffectWhenUnsupported(t *testing.T) {
 	dev.markBad(5, modeCooked)
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
-	if _, err := ripISO(dev, dev.toc, out, 0, 1, true, false, false, true); err != nil {
+	if _, err := ripISO(t.Context(), dev, dev.toc, out, 0, 1, true, false, false, true); err != nil {
 		t.Fatal(err)
 	}
 	gotBad := badRanges(readMap(t, out+".map"), testiso.SectorSize)
@@ -915,7 +915,7 @@ func TestRipISOReactiveFallbackRecoversASector(t *testing.T) {
 	cooked.putCooked(5, markSector(5, testiso.SectorSize))
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
-	if _, err := ripISO(cooked, cooked.toc, out, 0, 1, true, false, false, true); err != nil {
+	if _, err := ripISO(t.Context(), cooked, cooked.toc, out, 0, 1, true, false, false, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -964,7 +964,7 @@ func TestRipISONonCDRipsWithNoFlag(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
 	// cookedFallback is false: the flag governs the CD case alone.
-	if _, err := ripISO(cooked, cooked.toc, out, 0, 1, true, false, false, false); err != nil {
+	if _, err := ripISO(t.Context(), cooked, cooked.toc, out, 0, 1, true, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1007,7 +1007,7 @@ func TestRipISOCleanCDWritesAnEmptyCookedMap(t *testing.T) {
 	cooked := newFakeCookedDevice(dev)
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
-	if _, err := ripISO(cooked, cooked.toc, out, 0, 1, true, false, false, true); err != nil {
+	if _, err := ripISO(t.Context(), cooked, cooked.toc, out, 0, 1, true, false, false, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := finishedRanges(readMap(t, out+".cooked.map"), testiso.SectorSize); len(got) != 0 {
@@ -1154,5 +1154,99 @@ func TestRipRefusesAnEmptyRange(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "disc.iso")
 	if code := runRip([]string{"/dev/fake", out}); code != subcmd.ExitFailure {
 		t.Errorf("runRip over an empty range = %d; want %d", code, subcmd.ExitFailure)
+	}
+}
+
+// interruptingDevice cancels the rip while a sector is being read.
+type interruptingDevice struct {
+	*fakeDevice
+	at     int64
+	cancel context.CancelFunc
+}
+
+func (d interruptingDevice) ReadSector(lba int64) ([]byte, error) {
+	if lba == d.at {
+		d.cancel()
+	}
+	return d.fakeDevice.ReadSector(lba)
+}
+
+func (d interruptingDevice) ReadRawSector(lba int64, tt cdrom.TrackType) ([]byte, error) {
+	if lba == d.at {
+		d.cancel()
+	}
+	return d.fakeDevice.ReadRawSector(lba, tt)
+}
+
+// An interrupted rip still writes the map, and the cue sheet for a BIN, since
+// without them what was read cannot be interpreted.
+func TestInterruptedRipKeepsItsSidecars(t *testing.T) {
+	const at = 3
+	dir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	disc := isoDisc()
+	out := filepath.Join(dir, "disc.iso")
+	if _, err := ripISO(ctx, interruptingDevice{disc, at, cancel}, disc.toc, out, 0, 1, true, false, false, false); err == nil {
+		t.Error("an interrupted ISO rip returned no error")
+	}
+	if got := finishedRanges(readMap(t, out+".map"), cdrom.DataSectorSize); !slices.Equal(got, [][2]int64{{0, at + 1}}) {
+		t.Errorf("ISO map finished ranges = %v; want the %d sectors read", got, at+1)
+	}
+
+	ctx, cancel = context.WithCancel(t.Context())
+	disc = mixedDisc()
+	stem := filepath.Join(dir, "mixed")
+	if _, err := ripCueBin(ctx, interruptingDevice{disc, at, cancel}, disc.toc, stem, 1, true, false, false); err == nil {
+		t.Error("an interrupted BIN rip returned no error")
+	}
+	if got := finishedRanges(readMap(t, stem+".bin.map"), cdrom.RawSectorSize); !slices.Equal(got, [][2]int64{{0, at + 1}}) {
+		t.Errorf("BIN map finished ranges = %v; want the %d sectors read", got, at+1)
+	}
+	if _, err := os.Stat(stem + ".cue"); err != nil {
+		t.Errorf("no cue sheet: %v", err)
+	}
+}
+
+// Bad sectors in a data track followed by audio are damage, not pregap.
+func TestRipCueBinBadDataBeforeAudio(t *testing.T) {
+	disc := mixedDisc()
+	for i := range disc.toc.Tracks {
+		disc.toc.Tracks[i].Index0LBA = 0
+	}
+	disc.markBad(20, modeRawData, modeRawAudio)
+	stem := filepath.Join(t.TempDir(), "disc")
+	st, err := ripCueBin(t.Context(), disc, disc.toc, stem, 1, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Code() != subcmd.ExitDegraded {
+		t.Errorf("exit = %d; want ExitDegraded", st.Code())
+	}
+	if got := badRanges(readMap(t, stem+".bin.map"), cdrom.RawSectorSize); !slices.Equal(got, [][2]int64{{20, 1}}) {
+		t.Errorf("bad ranges = %v; want sector 20", got)
+	}
+}
+
+// A rip replaces what an earlier one left only when told to, sidecars included.
+func TestRipSidecarsNeedForce(t *testing.T) {
+	disc := isoDisc()
+	for _, side := range []string{".map", ".cooked.map"} {
+		out := filepath.Join(t.TempDir(), "disc.iso")
+		if _, err := ripISO(t.Context(), disc, disc.toc, out, 0, 1, true, false, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(out); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ripISO(t.Context(), disc, disc.toc, out, 0, 1, true, false, false, false); err == nil {
+			t.Errorf("a rip over an existing %s went ahead without -f", side)
+		}
+		if _, err := ripISO(t.Context(), disc, disc.toc, out, 0, 1, false, true, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(out + side); err == nil {
+			t.Errorf("the earlier rip's %s is beside the new image", side)
+		}
 	}
 }

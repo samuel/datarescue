@@ -239,6 +239,9 @@ func (vo *volume) Damage(e fstool.Entry) (int64, int) {
 			continue
 		}
 		for _, rg := range rs {
+			if rg.Outside {
+				continue // the map covers the medium, and these bytes are not on it
+			}
 			for _, b := range vo.im.Unrecovered(vo.im.Offset+rg.ImageOffset, rg.Length) {
 				lost += b.Size
 				ranges++

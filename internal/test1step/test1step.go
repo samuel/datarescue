@@ -81,6 +81,11 @@ type Options struct {
 	// really holds, keyed by chunk serial: the catalog then claims more for the
 	// chunk than the file table gives the whole file.
 	LongOrigSize map[int]int64
+	// EditChunks and EditFiles change the rows of the chunk and file tables
+	// before they are written, for a row that is lost or damaged. A row's
+	// fields are in the order the catalog declares them.
+	EditChunks func(rows [][]string) [][]string
+	EditFiles  func(rows [][]string) [][]string
 }
 
 // DefaultFiles returns the file set Build uses when none is given. It covers a

@@ -231,6 +231,12 @@ func (fs *FS) ReadInode(inodeNum uint32) (*Inode, error) {
 	}
 	gd := fs.gds[group]
 	inodeOff := int64(gd.InodeTable)*int64(fs.blkSize) + int64(localIdx)*int64(fs.sb.InodeSize)
+	if gd.InodeTable == 0 {
+		return nil, fmt.Errorf("extfs: read inode %d: the descriptor of group %d names no inode table", inodeNum, group)
+	}
+	if err := fs.checkBlock(inodeOff / int64(fs.blkSize)); err != nil {
+		return nil, fmt.Errorf("extfs: read inode %d: %w", inodeNum, err)
+	}
 	buf := make([]byte, fs.sb.InodeSize)
 	if err := fs.readAt(inodeOff, buf); err != nil {
 		return nil, fmt.Errorf("extfs: read inode %d: %w", inodeNum, err)

@@ -2,6 +2,7 @@ package img86f
 
 import (
 	"errors"
+	"io"
 	"testing"
 )
 
@@ -137,7 +138,10 @@ func TestErrCRCReachesTheCaller(t *testing.T) {
 	if !errors.Is(err, ErrCRC) {
 		t.Fatalf("Read = %v; want an error matching ErrCRC", err)
 	}
-	if n != 512 {
-		t.Errorf("read %d bytes; the sector's data is delivered alongside the CRC failure", n)
+	if n != 0 {
+		t.Errorf("read counted %d bytes of a sector that failed its CRC", n)
+	}
+	if _, err := io.ReadFull(r, buf); !errors.Is(err, ErrCRC) {
+		t.Errorf("io.ReadFull = %v; want an error matching ErrCRC", err)
 	}
 }

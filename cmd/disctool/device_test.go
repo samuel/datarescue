@@ -38,7 +38,7 @@ func TestRipARealDevice(t *testing.T) {
 	}
 	out := filepath.Join(t.TempDir(), "disc.iso")
 
-	if code := runRip([]string{"-map", "-verbose", device, out}); code != subcmd.ExitOK {
+	if code := runRip([]string{"-verbose", device, out}); code != subcmd.ExitOK {
 		t.Fatalf("runRip = %d; want %d", code, subcmd.ExitOK)
 	}
 
@@ -76,7 +76,7 @@ func TestRipRecordsAnInjectedBadSector(t *testing.T) {
 	// A rip over damage produces a usable image and says the disc was not
 	// sound: the point of the tool is to recover what it can and record the
 	// rest, and the status distinguishes that from a rip that failed.
-	if code := runRip([]string{"-map", "-verbose", device, out}); code != subcmd.ExitDegraded {
+	if code := runRip([]string{"-verbose", device, out}); code != subcmd.ExitDegraded {
 		t.Fatalf("runRip over injected damage = %d; want %d", code, subcmd.ExitDegraded)
 	}
 

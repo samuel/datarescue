@@ -48,6 +48,9 @@ type DirEntry struct {
 	// Path, with the file it belongs to. Classic Mac discs use them for
 	// resource forks.
 	Associated bool
+	// Interleaved marks a file recorded with gaps between runs of its data,
+	// which this package does not read: opening it gives ErrInterleaved.
+	Interleaved bool
 
 	// ModTime is the Rock Ridge TF modify time when the record carries one,
 	// else the directory record's recording date. It is zero when neither is
@@ -263,13 +266,47 @@ func (r *Reader) volumeDates(pvd []byte) {
 	}
 }
 
+// ErrInterleaved reports a file recorded in interleaved mode.
+var ErrInterleaved = errors.New("iso: interleaved files are not supported")
+
+// ErrBlockSize reports a volume whose logical blocks are not 2048 bytes. Every
+// address on it counts in those blocks, so none can be read as a sector.
+var ErrBlockSize = errors.New("iso: only volumes with 2048-byte logical blocks are supported")
+
+// checkBlockSize looks at the PVD's logical block size, which is recorded in
+// both byte orders. Only a size the format allows and both copies agree on is
+// believed; anything else is a damaged field on what is almost certainly an
+// ordinary disc.
+func (r *Reader) checkBlockSize(pvd []byte) error {
+	le, be := binary.LittleEndian.Uint16(pvd[128:]), binary.BigEndian.Uint16(pvd[130:])
+	switch {
+	case le == UserDataSize:
+		return nil
+	case le == be && (le == 512 || le == 1024):
+		return fmt.Errorf("%w; this one has %d-byte blocks", ErrBlockSize, le)
+	}
+	r.issues = append(r.issues, fmt.Sprintf(
+		"the volume descriptor records a logical block size of %d (%d in its other copy); reading it as %d", le, be, UserDataSize))
+	return nil
+}
+
+// extentLBA is where a directory record's data starts: past the extended
+// attribute record, whose length in blocks is byte 1 and which sits at the
+// front of the extent without counting in the data length.
+func extentLBA(rec []byte) int64 {
+	return int64(binary.LittleEndian.Uint32(rec[2:6])) + int64(rec[1])
+}
+
 // init parses the PVD and scans the supplementary VDs for Joliet.
 func (r *Reader) init(pvd []byte) error {
 	r.volume = identifiers(pvd, false)
+	if err := r.checkBlockSize(pvd); err != nil {
+		return err
+	}
 	r.volumeDates(pvd)
 	r.totalSectors = int64(binary.LittleEndian.Uint32(pvd[80:84]))
 	rootRec := pvd[156:190]
-	r.rootLBA = int64(binary.LittleEndian.Uint32(rootRec[2:6]))
+	r.rootLBA = extentLBA(rootRec)
 	r.rootSize = int64(binary.LittleEndian.Uint32(rootRec[10:14]))
 	r.rootTime = r.rootRecordTime(rootRec, "primary")
 
@@ -296,7 +333,7 @@ func (r *Reader) init(pvd []byte) error {
 			if strings.Contains(esc, "%/@") || strings.Contains(esc, "%/C") || strings.Contains(esc, "%/E") {
 				r.joliet = identifiers(vd, true)
 				jolietRoot := vd[156:190]
-				r.jolietRootLBA = int64(binary.LittleEndian.Uint32(jolietRoot[2:6]))
+				r.jolietRootLBA = extentLBA(jolietRoot)
 				r.jolietRootSize = int64(binary.LittleEndian.Uint32(jolietRoot[10:14]))
 				r.jolietRootTime = r.rootRecordTime(jolietRoot, "Joliet")
 			}
@@ -524,6 +561,9 @@ func (r *Reader) OpenFile(e DirEntry) *FileReader {
 	}
 	fr := &FileReader{r: r, extents: exts, remain: total, total: total,
 		incomplete: e.Incomplete, sec: make([]byte, r.sectorSize)}
+	if e.Interleaved {
+		fr.err = ErrInterleaved
+	}
 	fr.nextExtent()
 	return fr
 }
@@ -601,7 +641,14 @@ func (fr *FileReader) Read(p []byte) (int, error) {
 
 		n, err := fr.r.readSectorInto(fr.lba, fr.sec)
 		if err != nil {
-			if !fr.fill.Filling() {
+			// Past the end of both the image and the volume there is no medium
+			// left to have lost anything: the recorded size is wrong, and
+			// filling to it could write gigabytes of zeros.
+			absurd := errors.Is(err, io.EOF) && fr.lba >= fr.r.totalSectors
+			if absurd {
+				err = fmt.Errorf("the file runs past the end of the volume: %w", err)
+			}
+			if absurd || !fr.fill.Filling() {
 				fr.err = &SectorReadError{LBA: fr.lba, Offset: fr.off, N: n, Err: err}
 				if n == 0 {
 					return 0, fr.err

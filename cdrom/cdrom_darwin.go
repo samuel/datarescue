@@ -186,6 +186,9 @@ func (d *darwinDevice) ReadSector(lba int64) ([]byte, error) {
 	var lastErr error
 	for attempt := range d.retries {
 		retryWait(attempt)
+		// The driver writes back how much it read, which can be short of a
+		// sector without an error.
+		req.BufferLength = DataSectorSize
 		err := ioctl(d.f.Fd(), ioctlCDRead, uintptr(unsafe.Pointer(&req))) //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
 		runtime.KeepAlive(buf)
 		if err != nil {
@@ -193,6 +196,10 @@ func (d *darwinDevice) ReadSector(lba int64) ([]byte, error) {
 			if !retryable(err) {
 				break
 			}
+			continue
+		}
+		if req.BufferLength != DataSectorSize {
+			lastErr = fmt.Errorf("cdrom: DKIOCCDREAD lba %d: %d of %d bytes read", lba, req.BufferLength, DataSectorSize)
 			continue
 		}
 		return buf, nil
@@ -260,6 +267,9 @@ func (d *darwinDevice) ReadRawSector(lba int64, trackType TrackType) ([]byte, er
 	var lastErr error
 	for attempt := range d.retries {
 		retryWait(attempt)
+		// The driver writes back how much it read, which can be short of a
+		// sector without an error.
+		req.BufferLength = RawSectorSize
 		err := ioctl(d.f.Fd(), ioctlCDRead, uintptr(unsafe.Pointer(&req))) //nolint:gosec // audited: the ioctl needs the address, and every buffer reached through it is held live across the call with runtime.KeepAlive
 		runtime.KeepAlive(buf)
 		if err != nil {
@@ -267,6 +277,10 @@ func (d *darwinDevice) ReadRawSector(lba int64, trackType TrackType) ([]byte, er
 			if !retryable(err) {
 				break
 			}
+			continue
+		}
+		if req.BufferLength != RawSectorSize {
+			lastErr = fmt.Errorf("cdrom: DKIOCCDREAD raw lba %d: %d of %d bytes read", lba, req.BufferLength, RawSectorSize)
 			continue
 		}
 		return buf, nil

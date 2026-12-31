@@ -10,9 +10,19 @@ import (
 // ErrExists reports that the output path is already present and force was not given.
 var ErrExists = errors.New("output file already exists")
 
+// ErrIsInput reports that the output path is a file the run is reading from.
+var ErrIsInput = errors.New("output would overwrite an input of this run")
+
 // Create makes a file for writing, refusing to truncate an existing one unless
 // force is set. Parent directories are created as needed.
-func Create(path string, force bool) (*os.File, error) {
+//
+// inputs are the files the run reads from. An output that is one of them, by
+// whatever name, is refused even with force: a rescued image is often the only
+// copy.
+func Create(path string, force bool, inputs ...string) (*os.File, error) {
+	if err := CheckInputs(path, inputs); err != nil {
+		return nil, err
+	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("creating directory %s: %w", dir, err)
@@ -30,6 +40,23 @@ func Create(path string, force bool) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// CheckInputs reports ErrIsInput when path names the same file as an input.
+func CheckInputs(path string, inputs []string) error {
+	target, err := os.Stat(path)
+	if err != nil {
+		return nil //nolint:nilerr // nothing is there to overwrite; opening it reports any real problem
+	}
+	for _, in := range inputs {
+		if in == "" {
+			continue
+		}
+		if info, err := os.Stat(in); err == nil && os.SameFile(target, info) {
+			return fmt.Errorf("%s: %w", path, ErrIsInput)
+		}
+	}
+	return nil
 }
 
 // EnsureDir creates dir if needed and verifies it is a usable directory.

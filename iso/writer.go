@@ -19,9 +19,9 @@ type Writer struct {
 
 // NewWriter creates the output image. It refuses to truncate an existing file
 // unless force is set: re-running a rip over a good previous rip of one-shot
-// media destroys the only copy.
+// media destroys the only copy. The same goes for the map beside it.
 func NewWriter(path string, force bool) (*Writer, error) {
-	f, err := xio.Create(path, force)
+	f, err := xio.CreateWithMap(path, force)
 	if err != nil {
 		return nil, fmt.Errorf("iso: %w", err)
 	}
@@ -64,9 +64,8 @@ func (w *Writer) WriteZeroSector(lba int64) error {
 }
 
 func (w *Writer) WriteMap(path string) error {
-	// NewWriter already decided whether the image may be overwritten, so its
-	// sidecar is overwritten unconditionally: a stale map next to a fresh
-	// image is worse than none.
+	// NewWriter already refused a sidecar that may not be overwritten, and
+	// losing the map at the end of a rip would leave its zeros unexplained.
 	f, err := xio.Create(path, true)
 	if err != nil {
 		return fmt.Errorf("iso: create map file %s: %w", path, err)

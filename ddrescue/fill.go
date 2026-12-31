@@ -8,6 +8,10 @@ import (
 // copyChunk is how much of a file moves per write.
 const copyChunk = 64 << 10
 
+// maxEmptyReads is how many reads in a row may return nothing and no error
+// before the reader is taken to be stuck.
+const maxEmptyReads = 100
+
 // MapDest opens the destination for one file's map. It is separate from the
 // data writer because the map goes beside the file — a sidecar, or a member of
 // its own inside an archive — and is opened only once there is something to put
@@ -109,11 +113,15 @@ func Fill(dst io.WriteCloser, m MapDest, open func(*GapLog) (io.Reader, error)) 
 // copyFilled copies r into dst, reporting read and write failures separately.
 // io.Copy returns one error for both, which would report a full output disk as
 // a medium that lost data.
+//
+// Only a bare io.EOF ends the file. A reader's own error types unwrap to their
+// cause, so one wrapping io.EOF is a truncated medium and not a clean end.
 func copyFilled(dst io.Writer, r io.Reader) (n int64, readErr, writeErr error) {
 	buf := make([]byte, copyChunk)
+	var empty int
 	for {
 		m, rerr := r.Read(buf)
-		if !errors.Is(rerr, io.EOF) {
+		if rerr != io.EOF { //nolint:errorlint // a wrapped io.EOF is damage, see above
 			readErr = rerr
 		}
 		if m > 0 {
@@ -128,6 +136,11 @@ func copyFilled(dst io.Writer, r io.Reader) (n int64, readErr, writeErr error) {
 		}
 		if rerr != nil {
 			return n, readErr, nil
+		}
+		if m > 0 {
+			empty = 0
+		} else if empty++; empty >= maxEmptyReads {
+			return n, io.ErrNoProgress, nil
 		}
 	}
 }

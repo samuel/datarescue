@@ -33,7 +33,15 @@ type Writer struct {
 // over a good previous rip of one-shot media destroys the only copy.
 func NewWriter(stem string, toc cdrom.TOC, force bool) (*Writer, error) {
 	binPath := stem + ".bin"
-	f, err := xio.Create(binPath, force)
+	cuePath := stem + ".cue"
+	if !force {
+		// Checked before the rip rather than when the sheet is written at its
+		// end.
+		if _, err := os.Lstat(cuePath); err == nil {
+			return nil, fmt.Errorf("cuebin: %s: %w (use -f to overwrite)", cuePath, xio.ErrExists)
+		}
+	}
+	f, err := xio.CreateWithMap(binPath, force)
 	if err != nil {
 		return nil, fmt.Errorf("cuebin: %w", err)
 	}
@@ -47,7 +55,7 @@ func NewWriter(stem string, toc cdrom.TOC, force bool) (*Writer, error) {
 		toc:            toc,
 		mapping:        ddrescue.NewMapBuilder(cdrom.RawSectorSize),
 		binName:        filepath.Base(binPath),
-		cuePath:        stem + ".cue",
+		cuePath:        cuePath,
 		binStartLBA:    binStart,
 		detectedIndex0: make(map[uint8]int64),
 		detectedMode:   make(map[uint8]byte),
@@ -88,31 +96,35 @@ func (w *Writer) WriteZeroSector(lba int64) error {
 	return nil
 }
 
-// WritePregapSector appends 2352 zero bytes for an unreadable pregap sector.
-// Unlike WriteZeroSector it marks the sector finished, since an unreadable
-// pregap is expected rather than lost data.
+// WritePregapSector is WriteZeroSector for a sector in a pregap, which it also
+// takes as a sign of where the pregap starts.
 func (w *Writer) WritePregapSector(lba int64) error {
-	zeros := make([]byte, cdrom.RawSectorSize)
-	if _, err := w.bin.Write(zeros); err != nil {
-		return fmt.Errorf("cuebin: write pregap sector %d: %w", lba, err)
+	if err := w.WriteZeroSector(lba); err != nil {
+		return err
 	}
-	w.record(lba, false)
 	w.detectPregap(lba, nil) // nil = known non-data sector
 	return nil
 }
 
 // detectPregap records where each audio track's pregap starts for tracks whose
 // Index0LBA the TOC did not report. Only data sectors carry the 12-byte sync
-// pattern, so its absence marks the transition.
+// pattern, so inside a data track its absence marks the transition. Between two
+// audio tracks nothing in the sectors does, so nothing is detected.
 func (w *Writer) detectPregap(lba int64, data []byte) {
-	if len(data) >= 12 && [12]byte(data[:12]) == syncPattern {
-		return // sync header present → MODE1 data, not pregap
-	}
-	next, ok := w.toc.NextTrackAfter(lba)
-	if !ok || next.Number <= 1 || next.Type != cdrom.TrackTypeAudio {
+	if w.toc.TrackTypeAt(lba) != cdrom.TrackTypeData {
 		return
 	}
-	if next.Index0LBA == 0 && w.detectedIndex0[next.Number] == 0 {
+	next, ok := w.toc.NextTrackAfter(lba)
+	if !ok || next.Type != cdrom.TrackTypeAudio || next.Index0LBA != 0 {
+		return
+	}
+	if len(data) >= 12 && [12]byte(data[:12]) == syncPattern {
+		// Still the data track. A sector before this one that had no sync was
+		// damaged, not the start of the pregap.
+		delete(w.detectedIndex0, next.Number)
+		return
+	}
+	if _, seen := w.detectedIndex0[next.Number]; !seen {
 		w.detectedIndex0[next.Number] = lba
 	}
 }
@@ -135,9 +147,8 @@ func (w *Writer) detectMode(lba int64, data []byte) {
 }
 
 func (w *Writer) WriteMap(path string) error {
-	// NewWriter already decided whether the BIN may be overwritten, so its
-	// sidecars are overwritten unconditionally: a stale map next to a fresh
-	// image is worse than none.
+	// NewWriter already refused a sidecar that may not be overwritten, and
+	// losing the map at the end of a rip would leave its zeros unexplained.
 	f, err := xio.Create(path, true)
 	if err != nil {
 		return fmt.Errorf("cuebin: create map file %s: %w", path, err)
@@ -189,11 +200,11 @@ func (w *Writer) writeCUE() error {
 		// Prefer the TOC's Index0LBA, falling back to the pregap detected while
 		// writing for drives that report no in-track descriptors. Track 1's
 		// pregap is never ripped into the BIN, so skip it.
-		index0LBA := tr.Index0LBA
-		if index0LBA == 0 {
-			index0LBA = w.detectedIndex0[tr.Number]
+		index0LBA, ok := tr.Index0LBA, tr.Index0LBA != 0
+		if !ok {
+			index0LBA, ok = w.detectedIndex0[tr.Number]
 		}
-		if tr.Number > 1 && index0LBA != 0 {
+		if tr.Number > 1 && ok {
 			m0, s0, f0 := binSectorToMSF(index0LBA - binStartLBA)
 			fmt.Fprintf(&sb, "    INDEX 00 %02d:%02d:%02d\n", m0, s0, f0)
 		}

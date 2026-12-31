@@ -38,7 +38,11 @@ func damaged(t *testing.T, data []byte, ranges ...[2]int64) *ddrescue.Reader {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ddrescue.NewReader(bytes.NewReader(data), blocks)
+	r, err := ddrescue.NewReader(bytes.NewReader(data), blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func hexLine(off, size int64, status byte) string {

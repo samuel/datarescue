@@ -155,14 +155,21 @@ var (
 // buildCatalog renders the container: the seven tables, each with the index
 // member the original writer put beside it, behind a member directory.
 func buildCatalog(opts Options, dirs []dirRow, dirOf []int, chunks []chunk, sessions []session) []byte {
+	fileTable, chunkTable := fileRows(opts.Files, dirOf), chunkRows(chunks, opts)
+	if opts.EditFiles != nil {
+		fileTable = opts.EditFiles(fileTable)
+	}
+	if opts.EditChunks != nil {
+		chunkTable = opts.EditChunks(chunkTable)
+	}
 	tables := []struct {
 		name string
 		data []byte
 	}{
 		{"IOADISK.DBF", writeTable(diskCols, diskRows())},
 		{"IOADIR.DBF", writeTable(dirCols, dirRows(dirs))},
-		{"IOAFILE.DBF", writeTable(fileCols, fileRows(opts.Files, dirOf))},
-		{"IOAARCF.DBF", writeTable(chunkCols, chunkRows(chunks, opts))},
+		{"IOAFILE.DBF", writeTable(fileCols, fileTable)},
+		{"IOAARCF.DBF", writeTable(chunkCols, chunkTable)},
 		{"IOJOB.DBF", writeTable(jobCols, jobRows(opts))},
 		{"IOTEXT.DBF", writeTable(textCols, textRows())},
 		{"IOSESS.DBF", writeTable(sessionCols, sessionRows(sessions))},

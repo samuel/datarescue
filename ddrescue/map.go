@@ -50,8 +50,20 @@ type Reader struct {
 
 // NewReader pairs an image already open for random access with the blocks of
 // its map. The caller keeps ownership of ra, so Close is a no-op.
-func NewReader(ra io.ReaderAt, blocks []Block) *Reader {
-	r := &Reader{ra: ra, Blocks: blocks, end: mappedEnd(blocks)}
+//
+// The blocks may be in any order, and are refused for the same reasons a map
+// file is: overlapping blocks could admit failed bytes as data.
+func NewReader(ra io.ReaderAt, blocks []Block) (*Reader, error) {
+	blocks, err := orderBlocks(slices.Clone(blocks))
+	if err != nil {
+		return nil, err
+	}
+	return newReader(ra, nil, blocks), nil
+}
+
+// newReader builds a Reader over blocks already ordered and checked.
+func newReader(ra io.ReaderAt, closer io.Closer, blocks []Block) *Reader {
+	r := &Reader{ra: ra, closer: closer, Blocks: blocks, end: mappedEnd(blocks)}
 	r.size = imageSize(ra, r.end)
 	return r
 }
@@ -156,9 +168,7 @@ func Open(imageFile, mapFile string) (*Reader, error) {
 		imgf.Close() //nolint:errcheck
 		return nil, err
 	}
-	r := &Reader{ra: imgf, closer: imgf, Blocks: blocks, end: mappedEnd(blocks)}
-	r.size = imageSize(imgf, r.end)
-	return r, nil
+	return newReader(imgf, imgf, blocks), nil
 }
 
 func parseBlocks(raw string) ([]Block, error) {
@@ -203,7 +213,17 @@ func parseBlocks(raw string) ([]Block, error) {
 			Status: BlockStatus(p[2][0]),
 		})
 	}
-	// Read locates blocks by binary search, and callers walk them in order.
+	return orderBlocks(blocks)
+}
+
+// orderBlocks sorts blocks in place and checks them. Read locates blocks by
+// binary search, and callers walk them in order.
+func orderBlocks(blocks []Block) ([]Block, error) {
+	for _, b := range blocks {
+		if b.Offset < 0 || b.Size < 0 || b.Size > math.MaxInt64-b.Offset {
+			return nil, fmt.Errorf("ddrescue: block at %d with size %d is not an addressable range", b.Offset, b.Size)
+		}
+	}
 	slices.SortFunc(blocks, func(a, b Block) int { return cmp.Compare(a.Offset, b.Offset) })
 	// Overlap is rejected rather than resolved. Coverage is walked forward from
 	// one block to the next, so a finished block reaching into a failed one

@@ -9,6 +9,7 @@
 package testiso
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -73,6 +74,8 @@ func Build() []byte {
 	copy(pvd[40:72], []byte("                                "))
 	copy(pvd[40:72], VolumeID)
 	putU32both(pvd[80:], Sectors)
+	binary.LittleEndian.PutUint16(pvd[128:], SectorSize)
+	binary.BigEndian.PutUint16(pvd[130:], SectorSize)
 	putRoot(pvd[156:], rootLBA, SectorSize)
 	pad(pvd[318:446], Publisher)
 	copy(pvd[813:], Created.Format("20060102150405")+"00")

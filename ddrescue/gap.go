@@ -1,8 +1,10 @@
 package ddrescue
 
 import (
+	"cmp"
 	"fmt"
 	"io"
+	"slices"
 )
 
 // Gap is a range of a file that would not read. A gap-filling reader delivers
@@ -66,12 +68,24 @@ func (l *GapLog) Add(off, length int64, err error) {
 	l.gaps = append(l.gaps, Gap{FileOffset: off, Length: length, Err: err})
 }
 
-// Gaps returns the holes in file order.
+// Gaps returns the holes in file order, without overlaps, whatever order the
+// reader met them in.
 func (l *GapLog) Gaps() []Gap {
-	if l == nil {
+	if l == nil || len(l.gaps) == 0 {
 		return nil
 	}
-	return l.gaps
+	sorted := slices.Clone(l.gaps)
+	slices.SortStableFunc(sorted, func(a, b Gap) int { return cmp.Compare(a.FileOffset, b.FileOffset) })
+	out := sorted[:1]
+	for _, g := range sorted[1:] {
+		last := &out[len(out)-1]
+		if g.FileOffset > last.FileOffset+last.Length {
+			out = append(out, g)
+			continue
+		}
+		last.Length = max(last.Length, g.FileOffset+g.Length-last.FileOffset)
+	}
+	return out
 }
 
 // Bytes is how much of the file was filled with zeros.

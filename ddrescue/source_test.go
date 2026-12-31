@@ -140,7 +140,10 @@ func TestNewReaderMatchesOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close() //nolint:errcheck // read-only
-	wrapped := NewReader(f, opened.Blocks)
+	wrapped, err := NewReader(f, opened.Blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	buf1, buf2 := make([]byte, 0x20), make([]byte, 0x20)
 	n1, err1 := opened.ReadAt(buf1, 0xF0)

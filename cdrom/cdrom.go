@@ -101,10 +101,14 @@ func (t *TOC) NextTrackAfter(lba int64) (Track, bool) {
 	return Track{}, false
 }
 
+// pregapSectors is the two seconds a track of another type than the one before
+// it must be preceded by, which is where a pregap is when no INDEX 00 says.
+const pregapSectors = 150
+
 // InPregap reports whether lba falls in a track's pregap. When any track has a
-// known INDEX 00 the exact ranges decide; otherwise the answer falls back to
-// whether the next track is audio, since a pregap belongs to the track it
-// precedes and only audio pregaps are stored in the image.
+// known INDEX 00, only those positions count. Otherwise it is the last two
+// seconds before an audio track: only audio pregaps are stored in the image,
+// and anything earlier is the preceding track's own data.
 func (t *TOC) InPregap(lba int64) bool {
 	var haveIndex0 bool
 	for _, tr := range t.Tracks {
@@ -120,7 +124,7 @@ func (t *TOC) InPregap(lba int64) bool {
 		return false
 	}
 	next, ok := t.NextTrackAfter(lba)
-	return ok && next.Type == TrackTypeAudio
+	return ok && next.Type == TrackTypeAudio && lba >= next.StartLBA-pregapSectors
 }
 
 // LastDataSession returns the highest session containing a data track and the

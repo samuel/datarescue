@@ -251,7 +251,7 @@ func (d *dirWalk) record(rec []byte) error {
 	isDir := flags&flagDirectory != 0
 	raw := string(rec[33 : 33+nameLen])
 	ext := Extent{
-		LBA:  int64(binary.LittleEndian.Uint32(rec[2:6])),
+		LBA:  extentLBA(rec),
 		Size: int64(binary.LittleEndian.Uint32(rec[10:14])),
 	}
 
@@ -260,6 +260,7 @@ func (d *dirWalk) record(rec []byte) error {
 		if raw == d.chainRaw && !isDir {
 			d.chain.Extents = append(d.chain.Extents, ext)
 			d.chain.Size += ext.Size
+			d.chain.Interleaved = d.chain.Interleaved || rec[27] != 0
 			if flags&flagMultiExtent == 0 {
 				e := *d.chain
 				d.chain = nil
@@ -312,6 +313,14 @@ func (d *dirWalk) record(rec []byte) error {
 		return d.relocatedDir(e, fullPath, rr.childLink)
 	}
 	if !isDir {
+		if rec[27] != 0 {
+			e.Interleaved = true
+			d.issue("%s: recorded in interleaved mode, which is not supported, so it cannot be read", fullPath)
+		}
+		if total := w.r.totalSectors; ext.Size > 0 && total > 0 &&
+			ext.LBA+(ext.Size+UserDataSize-1)/UserDataSize > total {
+			d.issue("%s: %d bytes at sector %d run past the end of the %d-sector volume", fullPath, ext.Size, ext.LBA, total)
+		}
 		e.Extents = []Extent{ext}
 		e.Mode = entryMode(e)
 		e.Path = fullPath

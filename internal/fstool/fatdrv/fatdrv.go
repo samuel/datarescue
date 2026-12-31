@@ -201,7 +201,24 @@ func (v *volume) Open(e fstool.Entry) (fstool.Reader, error) {
 		return nil, fmt.Errorf("implausible size %d", de.FileSize)
 	}
 	//nolint:gosec // count is bounded against MaxUint32 immediately above
-	return v.f.OpenContiguousChain(de.FirstCluster, uint32(count), int64(de.FileSize))
+	cr, cerr := v.f.OpenContiguousChain(de.FirstCluster, uint32(count), int64(de.FileSize))
+	if cerr != nil {
+		return nil, fmt.Errorf("%w; -contiguous cannot replace it: %w", err, cerr)
+	}
+	return contiguousReader{Reader: cr, why: err}, nil
+}
+
+// contiguousReader reads a file whose chain is unusable by assuming its
+// clusters follow one another.
+type contiguousReader struct {
+	*fat.Reader
+	why error
+}
+
+var _ fstool.Guesser = contiguousReader{}
+
+func (r contiguousReader) Guess() string {
+	return fmt.Sprintf("the clusters were assumed to be contiguous, so the contents may be another file's (%s)", r.why)
 }
 
 // Damage is how much of an entry's data lies in ranges the rescue never

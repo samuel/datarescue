@@ -213,7 +213,7 @@ func (a *Archive) checkTotal(v Volume) {
 func (a *Archive) markIntact() {
 	for i := range a.files {
 		f := &a.files[i]
-		f.intact = f.Dir || f.dataOff >= 0 && a.index.intact(f.dataOff, f.Size)
+		f.intact = f.Dir || f.dataOff >= 0 && !f.cut && a.index.intact(f.dataOff, f.Size)
 	}
 }
 

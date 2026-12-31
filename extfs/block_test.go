@@ -97,7 +97,7 @@ func testTree(bad ...int64) *InodeReader {
 	for _, b := range bad {
 		faults[b] = true
 	}
-	fs := &FS{r: &blockFaulter{data: img, bad: faults}, blkSize: tblkSize}
+	fs := &FS{r: &blockFaulter{data: img, bad: faults}, blkSize: tblkSize, sb: &Superblock{BlocksCount: 5000}}
 
 	ino := &Inode{}
 	for i := range 12 {

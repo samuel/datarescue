@@ -34,6 +34,18 @@ func (e *BlockReadError) Unwrap() error { return e.Err }
 // block size, which is never smaller than 1 KiB.
 const retryUnit = 512
 
+// errBlockRange reports a block number past the end of the filesystem. Its bytes
+// exist in the image, but belong to whatever follows the volume.
+var errBlockRange = errors.New("block number is past the end of the filesystem")
+
+// checkBlock reports errBlockRange for a block the filesystem does not have.
+func (fs *FS) checkBlock(blockNum int64) error {
+	if blockNum >= int64(fs.sb.BlocksCount) {
+		return errBlockRange
+	}
+	return nil
+}
+
 // ReadBlock reads one filesystem block into buf, which must be BlockSize() long.
 // Block 0 is a sparse hole and zero-fills buf without any I/O.
 func (fs *FS) ReadBlock(blockNum uint32, buf []byte) error {
@@ -43,6 +55,9 @@ func (fs *FS) ReadBlock(blockNum uint32, buf []byte) error {
 	if blockNum == 0 {
 		clear(buf)
 		return nil
+	}
+	if err := fs.checkBlock(int64(blockNum)); err != nil {
+		return err
 	}
 	return fs.readAt(fs.blockOffset(blockNum), buf)
 }
@@ -162,6 +177,14 @@ func (r *InodeReader) Read(p []byte) (int, error) {
 		}
 		if sp.phys == 0 {
 			clear(r.buf) // sparse hole
+		} else if err := r.fs.checkBlock(int64(sp.phys)); err != nil {
+			err = &BlockReadError{BlockNum: sp.phys, Lost: 1, Err: err}
+			if !r.fill.Filling() {
+				r.err = err
+				return 0, err
+			}
+			clear(r.buf)
+			r.fill.Add(r.off, int64(r.fs.blkSize), err)
 		} else if n, err := r.fs.readAtN(r.fs.blockOffset(sp.phys), r.buf); err != nil {
 			if !r.fill.Filling() {
 				// Do not advance logBlk: this block stays the reader's position.

@@ -119,6 +119,12 @@ func (r *linearReader) Read(p []byte) (int, error) {
 				cyl, head, secNum, len(s.Data), r.sectorSize)
 		}
 
+		// The sector's bytes are not counted: io.ReadFull drops an error that
+		// comes with a full count, and the corrupt data would pass as good.
+		if s.CRCError {
+			return total, fmt.Errorf("cyl=%d head=%d sec=%d: %w", cyl, head, secNum, ErrCRC)
+		}
+
 		n := min(r.sectorSize-secOff, len(p))
 		if remaining := r.size - r.pos; int64(n) > remaining {
 			n = int(remaining)
@@ -128,10 +134,6 @@ func (r *linearReader) Read(p []byte) (int, error) {
 		p = p[n:]
 		r.pos += int64(n)
 		total += n
-
-		if s.CRCError {
-			return total, fmt.Errorf("cyl=%d head=%d sec=%d: %w", cyl, head, secNum, ErrCRC)
-		}
 	}
 	return total, nil
 }

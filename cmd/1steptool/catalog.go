@@ -56,7 +56,7 @@ func runCatalog(args []string) int {
 					failed++
 					continue
 				}
-				out, err := xio.Create(outPath, force)
+				out, err := xio.Create(outPath, force, inputs(a)...)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "%s catalog: %s\n", tool, err)
 					failed++

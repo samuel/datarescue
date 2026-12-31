@@ -45,6 +45,8 @@ type File struct {
 	idx     int
 	checked anchorState
 	intact  bool
+	// cut says the file's end is unknown and Size stops short of it.
+	cut bool
 }
 
 // anchorState tracks whether the accumulated offset has been checked against

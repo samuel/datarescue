@@ -512,6 +512,7 @@ func runExport(args []string) int {
 		return subcmd.ExitFailure
 	}
 
+	inputs := []string{cuePath, binPath, source.MapPath}
 	var exported, failed, damaged int
 	for i, tr := range cf.Tracks {
 		if len(wanted) > 0 && !wanted[tr.Number] {
@@ -525,11 +526,11 @@ func runExport(args []string) int {
 		if cuebin.IsAudio(tr.Mode) {
 			outPath = filepath.Join(dir, fmt.Sprintf("track%02d.wav", tr.Number))
 			log.Printf("track %02d  AUDIO  LBA %d–%d  → %s", tr.Number, startLBA, endLBA, outPath)
-			tm, err = exportAudio(source, startLBA, endLBA, binSS, *swapAudio, outPath, *force)
+			tm, err = exportAudio(source, startLBA, endLBA, binSS, *swapAudio, outPath, *force, inputs)
 		} else {
 			outPath = filepath.Join(dir, fmt.Sprintf("track%02d.iso", tr.Number))
 			log.Printf("track %02d  %-12s  LBA %d–%d  → %s", tr.Number, tr.Mode, startLBA, endLBA, outPath)
-			tm, err = exportData(source, startLBA, endLBA, tr.Mode, binSS, outPath, *force)
+			tm, err = exportData(source, startLBA, endLBA, tr.Mode, binSS, outPath, *force, inputs)
 		}
 		// The map is written even when the export then failed, since an
 		// artifact that zero-filled and then stopped is where it matters most. A
@@ -574,8 +575,8 @@ func runExport(args []string) int {
 	return subcmd.ExitOK
 }
 
-func exportData(src *cuebin.Source, startLBA, endLBA int64, mode string, binSectorSize int, outPath string, force bool) (*cuebin.TrackMap, error) {
-	f, err := xio.Create(outPath, force)
+func exportData(src *cuebin.Source, startLBA, endLBA int64, mode string, binSectorSize int, outPath string, force bool, inputs []string) (*cuebin.TrackMap, error) {
+	f, err := xio.CreateWithMap(outPath, force, inputs...)
 	if err != nil {
 		return nil, err
 	}
@@ -583,8 +584,8 @@ func exportData(src *cuebin.Source, startLBA, endLBA int64, mode string, binSect
 	return tm, xio.CloseAfter(f, err)
 }
 
-func exportAudio(src *cuebin.Source, startLBA, endLBA int64, binSectorSize int, swapBytes bool, outPath string, force bool) (*cuebin.TrackMap, error) {
-	f, err := xio.Create(outPath, force)
+func exportAudio(src *cuebin.Source, startLBA, endLBA int64, binSectorSize int, swapBytes bool, outPath string, force bool, inputs []string) (*cuebin.TrackMap, error) {
+	f, err := xio.CreateWithMap(outPath, force, inputs...)
 	if err != nil {
 		return nil, err
 	}

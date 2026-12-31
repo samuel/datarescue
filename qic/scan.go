@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 )
 
 // scanWindow is how much of the data region is examined at a time. The overlap
@@ -131,20 +132,27 @@ func samePath(a, b []string) bool {
 	return true
 }
 
+// nextWindow is where a sweep reads next, after a read at off that returned n
+// bytes and err. A read stopped by a bad segment resumes right after that
+// segment, so only what the segment held is skipped. It reports false at the
+// end of the data.
+func nextWindow(off int64, n int, err error) (int64, bool) {
+	if n == scanWindow {
+		return off + scanWindow - scanOverlap, true
+	}
+	var sre *SegmentReadError
+	if !errors.As(err, &sre) || sre.Length < 0 {
+		return 0, false
+	}
+	return max(sre.Offset+sre.Length, off+int64(n)+1), true
+}
+
 // findAnchor sweeps forward for the record belonging to the file.
 func (a *Archive) findAnchor(f *File, from int64) (int64, error) {
 	end := a.data.Size()
 	buf := make([]byte, scanWindow)
-	for off := from; off < end; off += scanWindow - scanOverlap {
+	for off := from; off < end; {
 		n, err := a.data.ReadAt(buf, off)
-		if n == 0 {
-			if err == nil || errors.Is(err, io.EOF) {
-				break
-			}
-			// A segment that will not read cannot hide the record from the
-			// segments after it, so the sweep steps over it.
-			continue
-		}
 		window := buf[:n]
 		for i := 0; i+scanOverlap <= len(window); i++ {
 			if binary.LittleEndian.Uint32(window[i:]) != datSig || !isDataAnchor(window[i:]) {
@@ -154,6 +162,11 @@ func (a *Archive) findAnchor(f *File, from int64) (int64, error) {
 				return off + int64(i), nil
 			}
 		}
+		next, ok := nextWindow(off, n, err)
+		if !ok {
+			break
+		}
+		off = next
 	}
 	return 0, fmt.Errorf("no record naming %q was found", f.Name)
 }
@@ -205,14 +218,9 @@ func (a *Archive) scanData() ([]File, error) {
 	// and a second copy of one record puts a phantom entry of no length between
 	// the two.
 	var taken int64
-	for off := int64(0); off < end; off += scanWindow - scanOverlap {
+	var holes []int64 // where each unreadable range starts
+	for off := int64(0); off < end; {
 		n, err := a.data.ReadAt(buf, off)
-		if n == 0 {
-			if err == nil || errors.Is(err, io.EOF) {
-				break
-			}
-			continue
-		}
 		window := buf[:n]
 		for i := 0; i+scanOverlap <= len(window); i++ {
 			at := off + int64(i)
@@ -229,9 +237,20 @@ func (a *Archive) scanData() ([]File, error) {
 				continue
 			}
 			found = append(found, anchor{off: at, rec: rec})
-			taken = at + 4 + int64(rec.size)
-			i += rec.size + 3
+			taken = at + 4 + int64(rec.size) + int64(rec.pathLen)
+			i += rec.size + rec.pathLen + 3
 		}
+		next, ok := nextWindow(off, n, err)
+		if !ok {
+			if off+int64(n) < end {
+				holes = append(holes, off+int64(n))
+			}
+			break
+		}
+		if n < scanWindow {
+			holes = append(holes, off+int64(n))
+		}
+		off = next
 	}
 	if len(found) == 0 {
 		return nil, errors.New("no record signature was found in the data region")
@@ -274,8 +293,22 @@ func (a *Archive) scanData() ([]File, error) {
 			start, _ := dataRecordSize(f.rec, a.lay.variant)
 			file.dataOff = f.off + start
 			file.Size = max(next-file.dataOff-trailerSize*a.lay.variant.fileTrailers(), 0)
+			// The record ending this file may have been in a range that did
+			// not read, so the file is only known to reach that far. What
+			// follows can be other files' data.
+			if h, found := slices.BinarySearch(holes, f.off); h < len(holes) && !found && holes[h] < next {
+				file.Size = max(holes[h]-file.dataOff, 0)
+				file.cut = true
+			}
 		}
 		files = append(files, file)
+	}
+	for _, f := range files {
+		if f.cut {
+			a.diags.add(DiagDataScan,
+				"%q runs into a part of the data region that did not read, and without the catalog where it ends is unknown, so only its first %d bytes are used",
+				f.Path, f.Size)
+		}
 	}
 	a.diags.add(DiagDataScan, "%d records were recovered by scanning the data region", len(files))
 	return files, nil

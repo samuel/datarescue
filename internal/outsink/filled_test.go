@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"samuelks.com/datarescue/ddrescue"
+	"samuelks.com/datarescue/internal/subcmd"
 )
 
 var errLost = errors.New("never recovered")
@@ -115,8 +116,9 @@ func TestWriteFilledReportsAnUnwritableMap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Take the map's name first, so creating it is refused as a duplicate.
+	// Take both names the map can have, so creating it is refused.
 	write(t, a, Entry{Path: "BIG.BIN.map"}, "not the map")
+	write(t, a, Entry{Path: "BIG.BIN.rescue.map"}, "not the map")
 
 	w, err := WriteFilled(a, Entry{Path: "BIG.BIN"}, filling(100, 0, 10))
 	if !errors.Is(err, ErrDuplicate) {
@@ -141,10 +143,9 @@ func TestWriteFilledDiscardsAFileWithNoMap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Stand something in the map's way that -f would be needed to replace.
-	if err := os.WriteFile(filepath.Join(root, "BIG.BIN.map"), []byte("in the way\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Take both names the map can have.
+	write(t, d, Entry{Path: "BIG.BIN.map"}, "in the way\n")
+	write(t, d, Entry{Path: "BIG.BIN.rescue.map"}, "in the way\n")
 	w, err := WriteFilled(d, Entry{Path: "BIG.BIN"}, filling(2048, 512, 512))
 	if err == nil {
 		t.Fatal("WriteFilled = nil; want the map's failure")
@@ -208,4 +209,62 @@ func zipMembers(t *testing.T, data []byte) map[string]string {
 		out[f.Name] = string(b)
 	}
 	return out
+}
+
+// A file recovered from the medium can have the name the map would take. The
+// map then goes under another name, and neither replaces the other.
+func TestWriteFilledMapNameTaken(t *testing.T) {
+	root := t.TempDir()
+	d, err := NewDir(root, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, Entry{Path: "BIG.BIN.map"}, "recovered data")
+	w, err := WriteFilled(d, Entry{Path: "BIG.BIN"}, filling(2048, 512, 512))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.MapName != "BIG.BIN.rescue.map" {
+		t.Errorf("the map went to %q", w.MapName)
+	}
+	if got, _ := os.ReadFile(filepath.Join(root, "BIG.BIN.map")); string(got) != "recovered data" {
+		t.Errorf("the recovered file now holds %q", got)
+	}
+}
+
+// -f replaces files from an earlier run, never one this run wrote, and a name
+// that differs only by case is the same file where the filesystem says so.
+func TestDirRefusesItsOwnFiles(t *testing.T) {
+	root := t.TempDir()
+	d, err := NewDir(root, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, Entry{Path: "FOO"}, "first")
+	if _, _, err := d.Create(Entry{Path: "FOO"}); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("a second FOO = %v; want ErrDuplicate", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "foo")); err != nil {
+		t.Skip("this filesystem tells case apart")
+	}
+	if _, _, err := d.Create(Entry{Path: "foo"}); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("foo over FOO = %v; want ErrDuplicate", err)
+	}
+}
+
+func TestFlagsOpenRefusesAnInput(t *testing.T) {
+	img := filepath.Join(t.TempDir(), "disk.img")
+	if err := os.WriteFile(img, []byte("image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{FormatZip, FormatTGZ} {
+		f := Flags{Out: img, Format: format, Force: true}
+		_, err := f.Open(img)
+		if subcmd.ExitFor(err) != subcmd.ExitUsage {
+			t.Errorf("%s over the image = %v; want a usage error", format, err)
+		}
+	}
+	if got, _ := os.ReadFile(img); string(got) != "image" {
+		t.Errorf("the image now holds %q", got)
+	}
 }

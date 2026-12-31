@@ -9,7 +9,8 @@ type layout struct {
 	headerBytes  int64 // volume table records, plus an MDID when present
 	dataStart    int64
 	catalogStart int64
-	segments     int // segments in the whole grid
+	end          int64 // where the volume's last segment ends
+	segments     int   // segments of the volume, from dataStart
 	dataSegments int
 	catalogSegs  int
 	compressed   bool
@@ -54,13 +55,13 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 			"the file is %d bytes past its header region, %d short of a whole %d-byte segment, so its last segment is truncated",
 			grid, SegmentSize-grid%SegmentSize, SegmentSize)
 	}
-	if want := int(v.Segments[1]) - int(v.Segments[0]) + 1; want != lay.segments {
+	if want := int(v.Segments[1]) - int(v.Segments[0]) + 1; volumes == 1 && want != lay.segments {
 		diag(DiagVTBLInconsistent,
 			"the volume table names QFA blocks %d to %d, which is %d segments, but the file holds %d",
 			v.Segments[0], v.Segments[1], want, lay.segments)
 	}
 
-	lay.dataStart = lay.headerBytes
+	lay.dataStart, lay.end = lay.headerBytes, size
 	payload := int64(SegmentSize)
 	if v.Compressed {
 		payload = segPayload
@@ -72,6 +73,11 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 		// the header region.
 		lay.catalogStart = lay.headerBytes + (int64(v.QFAEnd)-3)*SegmentSize
 		lay.dataStart = lay.headerBytes + (int64(v.QFAStart)-3)*SegmentSize
+		// Other volumes can follow this one, so its catalog ends where the
+		// directory's own size says.
+		if segs := (v.DirSize + payload - 1) / payload; segs > 0 {
+			lay.end = min(lay.catalogStart+segs*SegmentSize, size)
+		}
 	default:
 		segs := (v.DirSize + payload - 1) / payload
 		lay.catalogStart = size - segs*SegmentSize
@@ -83,6 +89,7 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 			"a directory of %d bytes puts the catalog at 0x%x, which is not a segment boundary inside the data, so it is taken as the last segment instead",
 			v.DirSize, lay.catalogStart)
 		lay.catalogStart = lay.headerBytes + int64(lay.segments-1)*SegmentSize
+		lay.end = size
 	}
 	if lay.dataStart < lay.headerBytes || lay.dataStart >= lay.catalogStart ||
 		(lay.dataStart-lay.headerBytes)%SegmentSize != 0 {
@@ -93,6 +100,7 @@ func resolveLayout(v Volume, volumes int, variant Variant, size int64, diag diag
 	}
 
 	lay.dataSegments = int((lay.catalogStart - lay.dataStart) / SegmentSize)
-	lay.catalogSegs = int((size - lay.catalogStart) / SegmentSize)
+	lay.catalogSegs = int((lay.end - lay.catalogStart) / SegmentSize)
+	lay.segments = lay.dataSegments + lay.catalogSegs
 	return lay, nil
 }

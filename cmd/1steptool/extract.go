@@ -55,7 +55,7 @@ func runExtract(args []string) int {
 			sel.register(fs)
 		},
 		func(a *onestep.Archive, sources []string) int {
-			sink, err := dest.Open()
+			sink, err := dest.Open(inputs(a)...)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s extract: %s\n", tool, err)
 				return subcmd.ExitFor(err)
@@ -65,6 +65,12 @@ func runExtract(args []string) int {
 			run := extractrun.New(tool, "extract", sink)
 			run.Verbose = verbose
 			run.RequireSelection = true
+			for _, d := range a.Disks() {
+				if d.Stray {
+					run.Note(d.Path, "belongs to another backup, so nothing was restored from it")
+					run.Record(extractrun.Failed)
+				}
+			}
 
 			for i := range a.Files() {
 				f := &a.Files()[i]
@@ -184,4 +190,14 @@ func runVerify(args []string) int {
 			}
 			return st.Code()
 		})(args)
+}
+
+// inputs lists the files the archive was opened from, which no output may
+// overwrite.
+func inputs(a *onestep.Archive) []string {
+	var paths []string
+	for _, d := range a.Disks() {
+		paths = append(paths, d.Path, d.MapPath)
+	}
+	return paths
 }

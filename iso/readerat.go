@@ -18,6 +18,8 @@ type FileReaderAt struct {
 	starts     []int64 // the file offset each extent begins at
 	size       int64
 	incomplete bool
+	// err refuses every read of a file this package cannot read.
+	err error
 }
 
 // OpenFileAt returns a FileReaderAt for a file's extents. An entry with no
@@ -28,6 +30,9 @@ func (r *Reader) OpenFileAt(e DirEntry) *FileReaderAt {
 		exts = []Extent{{LBA: e.StartLBA, Size: e.Size}}
 	}
 	f := &FileReaderAt{r: r, incomplete: e.Incomplete}
+	if e.Interleaved {
+		f.err = ErrInterleaved
+	}
 	for _, x := range exts {
 		// An empty extent holds nothing, and keeping it would put two extents
 		// at one file offset.
@@ -53,6 +58,9 @@ var errNegativeOffset = errors.New("iso: negative offset")
 func (f *FileReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errNegativeOffset
+	}
+	if f.err != nil {
+		return 0, f.err
 	}
 	ss := int64(f.r.sectorSize)
 	cooked := f.r.dataOffset == 0 && ss == UserDataSize

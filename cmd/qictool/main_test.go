@@ -284,7 +284,7 @@ func TestDecompressStopsPartWayStillWritesTheMap(t *testing.T) {
 	// prefix makes it out and the zeros standing in for the damage do not.
 	out := filepath.Join(t.TempDir(), "data.bin")
 	restore := openOutput
-	openOutput = func(string, bool) (io.WriteCloser, error) {
+	openOutput = func(string, bool, ...string) (io.WriteCloser, error) {
 		return &stopWriter{at: a.Segments()[0].End()}, nil
 	}
 	defer func() { openOutput = restore }()

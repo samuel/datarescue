@@ -78,6 +78,10 @@ type ImageRange struct {
 	FileOffset  int64
 	ImageOffset int64
 	Length      int64
+	// Outside marks a run whose extent names allocation blocks the volume does
+	// not have. ImageOffset is then where the blocks would be, which belongs to
+	// something else, so the run is lost and must not be read.
+	Outside bool
 }
 
 // ForkRef identifies one fork of one file: enough to resolve its extents without
@@ -138,17 +142,39 @@ func (f *fork) ranges() []ImageRange {
 		if ext.BlockCount == 0 || fileOff >= f.size {
 			continue
 		}
-		length := min(int64(ext.BlockCount)*blockSize, f.size-fileOff)
 		imgOff := f.v.AllocBlockOffset(ext.StartBlock)
-		// Coalesce with the previous run when the two are adjacent on disk.
-		if n := len(out); n > 0 && out[n-1].ImageOffset+out[n-1].Length == imgOff {
-			out[n-1].Length += length
-		} else {
-			out = append(out, ImageRange{FileOffset: fileOff, ImageOffset: imgOff, Length: length})
+		inside := f.v.blocksInside(ext) * blockSize
+		for _, part := range []struct {
+			length  int64
+			outside bool
+		}{
+			{inside, false},
+			{int64(ext.BlockCount)*blockSize - inside, true},
+		} {
+			length := min(part.length, f.size-fileOff)
+			if length <= 0 {
+				continue
+			}
+			// Coalesce with the previous run when the two are adjacent on disk.
+			if n := len(out); n > 0 && out[n-1].Outside == part.outside &&
+				out[n-1].ImageOffset+out[n-1].Length == imgOff {
+				out[n-1].Length += length
+			} else {
+				out = append(out, ImageRange{FileOffset: fileOff, ImageOffset: imgOff, Length: length, Outside: part.outside})
+			}
+			fileOff += length
+			imgOff += length
 		}
-		fileOff += length
 	}
 	return out
+}
+
+// errExtentOutside is why a run marked Outside is not read.
+var errExtentOutside = errors.New("the extent names allocation blocks past the end of the volume")
+
+// blocksInside is how many of an extent's blocks the volume has.
+func (v *Volume) blocksInside(ext Extent) int64 {
+	return min(max(int64(v.MDB.AllocationBlocks)-int64(ext.StartBlock), 0), int64(ext.BlockCount))
 }
 
 // readAt reads from the fork at a byte offset, walking its extents. The two
@@ -173,7 +199,11 @@ func (f *fork) readAt(p []byte, off int64) (int, error) {
 			remaining -= extentSize
 			continue
 		}
-		toRead := min(int64(len(p)-total), extentSize-remaining)
+		readable := f.v.blocksInside(ext)*blockSize - remaining
+		if readable <= 0 {
+			return total, errExtentOutside
+		}
+		toRead := min(int64(len(p)-total), readable)
 		startByte := f.v.AllocBlockOffset(ext.StartBlock)
 		n, err := f.v.r.ReadAt(p[total:total+int(toRead)], startByte+remaining)
 		total += n
@@ -182,6 +212,9 @@ func (f *fork) readAt(p []byte, off int64) (int, error) {
 		}
 		if total == len(p) {
 			return total, nil
+		}
+		if remaining+toRead < extentSize {
+			return total, errExtentOutside
 		}
 		remaining = 0
 	}
@@ -280,6 +313,12 @@ func (v *Volume) openFork(ref ForkRef) (*fork, error) {
 	}
 	f := &fork{v: v, ref: ref, extents: extents, size: ref.Size}
 	f.tail = v.classifyTail(f, ref, truncated)
+	for _, rng := range f.ranges() {
+		if rng.Outside {
+			v.diag(DiagExtentOutOfRange, ref.CNID,
+				"file %d: %d bytes at file offset %d are recorded past the end of the volume", ref.CNID, rng.Length, rng.FileOffset)
+		}
+	}
 	return f, nil
 }
 
@@ -345,7 +384,11 @@ func (r *ForkReader) fillBuf() error {
 	want := min(blockSize, rng.Length-r.within, r.total-r.off)
 	buf := r.buf[:want]
 
-	n, err := r.v.readAtN(rng.ImageOffset+r.within, buf)
+	var n int
+	err := errExtentOutside
+	if !rng.Outside {
+		n, err = r.v.readAtN(rng.ImageOffset+r.within, buf)
+	}
 	if err != nil {
 		fe := &ForkReadError{
 			CNID: r.f.ref.CNID, ForkType: r.f.ref.Type, Extent: r.idx,
@@ -361,6 +404,12 @@ func (r *ForkReader) fillBuf() error {
 				return nil
 			}
 			return fe
+		}
+		if rng.Outside {
+			clear(buf)
+			r.fill.Add(r.base+r.off, want, fe)
+			r.hold(int(want), want)
+			return nil
 		}
 		// Retry a logical block at a time, so a bad sector loses only that
 		// sector and not the whole allocation block, which on a 1536-byte

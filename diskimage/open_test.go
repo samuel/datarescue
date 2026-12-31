@@ -585,8 +585,7 @@ func TestCompressedImage(t *testing.T) {
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Open returned %v, want ErrNotFound", err)
 	}
-	var nf *NotFoundError
-	if !errors.As(err, &nf) {
+	if _, ok := errors.AsType[*NotFoundError](err); !ok {
 		t.Errorf("error %v is not a *NotFoundError", err)
 	}
 	if !strings.Contains(err.Error(), "gzip-compressed") {

@@ -248,13 +248,16 @@ func (r *Run) Write(e outsink.Entry, size int64, open func(*ddrescue.GapLog) (io
 	case w.Err != nil:
 		r.Note(src, "kept %s of %s: %s", humanize.Bytes(w.Bytes), declared(size), w.Err)
 		return w, r.count(Partial)
-	case w.Damaged():
-		r.Note(src, "%s", w.GapMessage())
-		return w, r.count(Filled)
 	case size >= 0 && w.Bytes != size:
+		if w.Damaged() {
+			r.Note(src, "%s", w.GapMessage())
+		}
 		r.Note(src, "%s came back where the medium records %s",
 			humanize.Bytes(w.Bytes), humanize.Bytes(size))
 		return w, r.count(Partial)
+	case w.Damaged():
+		r.Note(src, "%s", w.GapMessage())
+		return w, r.count(Filled)
 	}
 	if r.Verbose {
 		r.log.Plainf("%s -> %s (%s)", src, w.Dest, humanize.Bytes(w.Bytes))

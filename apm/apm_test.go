@@ -45,7 +45,11 @@ func damaged(t *testing.T, img []byte, ranges ...[2]int) *ddrescue.Reader {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ddrescue.NewReader(bytes.NewReader(img), blocks)
+	r, err := ddrescue.NewReader(bytes.NewReader(img), blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func hfsParts() []testapm.Partition {

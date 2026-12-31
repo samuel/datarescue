@@ -119,13 +119,17 @@ fstool extract -o ./out disk.img A.TXT   # named files only
 Names are taken from the damaged medium, so every one is sanitized before it is
 written: path separators, `..`, absolute prefixes, NUL and control characters
 and Windows reserved device names cannot place a file outside the output
-directory. Existing files are never overwritten without `-f`.
+directory. Existing files are never overwritten without `-f`, and a `.map` left
+beside one by an earlier run counts as existing; `-f` replaces the file and
+removes that map. No output ever overwrites a file the run is reading from, or
+one it wrote itself, with or without `-f`.
 
 Extraction is best-effort by design. A file whose data is only partly readable
 is written with the bytes that were recovered and reported, rather than skipped;
 `fstool extract -contiguous` additionally reads a file whose cluster chain is
 broken as a straight run of clusters from its first, which recovers files on a
-volume whose FAT is damaged but whose data is intact.
+volume whose FAT is damaged but whose data is intact. That is an assumption, so
+such a file is reported as one and the command exits 1.
 
 ### Carrying the damage forward
 
@@ -158,6 +162,8 @@ its full length, with zeros standing in for the bytes that were never read and a
 archive, as a member of its own). Nothing is ever zero-filled without that map:
 the data and the map are written by one call, so a file cannot come back at full
 size with invisible holes — the failure this toolkit exists to prevent. Where the
+map's name is taken by a file recovered from the medium, the map is written as
+`<name>.rescue.map` instead and the report says so. Where the
 map cannot be written the file is taken back out of the output directory, since a
 missing file is the better half of that trade; inside an archive a member cannot
 be removed, so the report lists it and the run fails.
@@ -524,9 +530,10 @@ disk.img "Photo"`, not `Photo.tif`), and so does every message about the
 medium.
 
 When two files collide once extended, the run fails rather than renaming one:
-these tools do not invent a name nothing on the medium supports. With `-f` the
-second file overwrites the first, as it does for any two names that sanitize
-alike.
+these tools do not invent a name nothing on the medium supports. The same goes
+for any two names that sanitize alike, or that differ only by case on a
+filesystem that ignores it. `-f` does not change this: it replaces files from an
+earlier run.
 
 A file's name can contain `/`, which is an ordinary character on HFS where the
 separator is `:`. The two swap roles on the way out, the same substitution
@@ -544,7 +551,12 @@ to an ISO or CUE/BIN image, choosing the format from the table of contents
 unless told otherwise. A sector that will not read is zero-filled and recorded
 as bad in the `.map`, which is written always and even if the rip dies partway
 through: a partial image with no map cannot be interpreted, and the zeros a rip
-puts in cannot be told from data without one. `-no-map` turns it off.
+puts in cannot be told from data without one. Interrupting a rip with Ctrl-C
+stops it after the current sector and still writes the map, and the cue sheet
+for a BIN; a second Ctrl-C ends it at once. `-no-map` turns the map off.
+
+A sector in an audio track's pregap that reads neither as data nor as audio is
+zero-filled and recorded as bad like any other.
 
 ```bash
 disctool info /dev/disk8                           # what is in the drive
@@ -562,7 +574,7 @@ disctool rip [flags] <device> <output>
                      the few the device makes of its own (default 3)
   -cooked-fallback   on a CD, read a sector the low-level command could not through a
                      plain block read instead
-  -f                 overwrite an existing output image
+  -f                 overwrite an existing output image and its sidecars
   -verbose           log each bad sector
 ```
 
@@ -735,7 +747,13 @@ A chunk that will not read or decompress — or one on a disk of the set that wa
 never supplied — becomes zeros at the size the catalog records for it, with a
 `<name>.map` beside the file saying where. A backup missing a middle disk
 therefore restores at full length with the gaps marked, rather than stopping at
-the first file that needs it.
+the first file that needs it. The same goes for a chunk whose row in the catalog
+was lost, whose size follows from the chunks around it.
+
+A disk that belongs to another backup is not used: its chunks would be taken for
+this one's. `extract` then restores the backup the catalog describes and exits 3,
+since the other disk was given and not restored. Of two images of one disk the
+longer is used.
 
 A file whose data stops partway anyway is kept, along with the reason, since a
 partial recovery is still evidence of what the backup held. So is one whose
@@ -816,6 +834,9 @@ beside the archive (`backup.qic.map`, or `backup.map`) and disabled with
 the volume table records a Windows 98 or ME archive writes one of per source
 drive, and `-source` to choose whether the file list comes from the catalog,
 from scanning the data region, or from the catalog with the scan as a fallback.
+A file found by scanning that runs into a segment that did not read is kept only
+up to there, since nothing then says where it ends. Reading a second volume
+follows the format's documentation and has not been tried on a real archive.
 
 #### qictool verify
 

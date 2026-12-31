@@ -89,8 +89,11 @@ func TestInPregapWithoutIndex0(t *testing.T) {
 			{Number: 3, Type: TrackTypeData, StartLBA: 20000},
 		},
 	}
-	if !toc.InPregap(9999) {
-		t.Error("InPregap before an audio track = false")
+	if !toc.InPregap(9999) || !toc.InPregap(9850) {
+		t.Error("InPregap in the two seconds before an audio track = false")
+	}
+	if toc.InPregap(9849) || toc.InPregap(50) {
+		t.Error("InPregap = true for the data track itself")
 	}
 	if toc.InPregap(19999) {
 		t.Error("InPregap before a data track = true")

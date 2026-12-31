@@ -108,6 +108,10 @@ func (r *Reader) Read(p []byte) (int, error) {
 	for {
 		remain := r.file.Size - r.off
 		if remain <= 0 {
+			if r.file.cut {
+				r.err = &FileReadError{Path: r.file.Path, N: r.off, Err: errors.New("a part of the archive that did not read, past which the file's end is unknown")}
+				return 0, r.err
+			}
 			return 0, io.EOF
 		}
 		if int64(len(p)) > remain {

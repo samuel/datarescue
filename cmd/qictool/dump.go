@@ -45,8 +45,8 @@ func runSegments(args []string) int {
 // openOutput makes the file a decompress writes to. It is a variable so a test
 // can hand back an output that stops taking bytes part way and reach the map
 // written below after a failed run.
-var openOutput = func(path string, force bool) (io.WriteCloser, error) {
-	return xio.Create(path, force)
+var openOutput = func(path string, force bool, inputs ...string) (io.WriteCloser, error) {
+	return xio.CreateWithMap(path, force, inputs...)
 }
 
 func runDecompress(args []string) int {
@@ -67,7 +67,7 @@ func runDecompress(args []string) int {
 			d := region{a: a, stream: out == "-", mapping: ddrescue.NewMapBuilder(1)}
 			w := io.WriteCloser(nopCloser{os.Stdout})
 			if !d.stream {
-				f, err := openOutput(out, force)
+				f, err := openOutput(out, force, a.Source().Path, a.Source().Map)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "%s decompress: %s\n", tool, err)
 					return subcmd.ExitFailure
@@ -200,9 +200,8 @@ func (d *region) put(w io.Writer, b []byte) error {
 	return err
 }
 
-// writeRegionMap writes the sidecar listing the output's own holes. The output
-// itself was gated by -f; a stale map beside a fresh output is worse than
-// none.
+// writeRegionMap writes the sidecar listing the output's own holes. A sidecar
+// that may not be overwritten was already refused when the output was opened.
 func writeRegionMap(b *ddrescue.MapBuilder, path string) error {
 	f, err := xio.Create(path, true)
 	if err != nil {

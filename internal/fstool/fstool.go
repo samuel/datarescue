@@ -161,6 +161,13 @@ type Reader interface {
 	Fill(*ddrescue.GapLog)
 }
 
+// Guesser is a reader that may be delivering the wrong bytes, because the
+// volume does not say where the file's data is and the driver assumed it.
+type Guesser interface {
+	// Guess says what was assumed.
+	Guess() string
+}
+
 // ShiftedFiller is a reader that can record its holes at an offset into the
 // file being written, for bytes that land after a header.
 //

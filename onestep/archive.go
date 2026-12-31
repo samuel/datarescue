@@ -45,6 +45,8 @@ type Disk struct {
 	// placed on this disk, or 0 when none were.
 	FirstChunk int
 	LastChunk  int
+	// Stray marks a disk of another backup, which nothing is read from.
+	Stray bool
 }
 
 // diskFile is one open disk of the set.
@@ -56,6 +58,11 @@ type diskFile struct {
 	dataLength int64
 	r          io.ReaderAt
 	closer     io.Closer
+	// excluded marks a disk that is not used: it belongs to another backup, or
+	// a better image of the same disk was given.
+	excluded bool
+	// stray marks an excluded disk that belongs to another backup.
+	stray bool
 
 	// expected, firstChunk and lastChunk are filled in once the chunks have
 	// been placed; see Disk for what they mean.
@@ -102,7 +109,6 @@ func OpenSources(srcs []Source) (*Archive, error) {
 	sort.SliceStable(a.disks, func(i, j int) bool {
 		return a.disks[i].header.Disk < a.disks[j].header.Disk
 	})
-	a.checkSet()
 
 	catDisk := -1
 	for i, d := range a.disks {
@@ -121,6 +127,8 @@ func OpenSources(srcs []Source) (*Archive, error) {
 	}
 
 	a.catDisk = a.disks[catDisk]
+	a.excludeStrays()
+	a.checkSet()
 	if err := a.readCatalogFrom(a.catDisk); err != nil {
 		return nil, a.failed(err)
 	}
@@ -208,26 +216,54 @@ func (d *diskFile) close() error {
 // missing. It reports rather than refuses, so listing a set with a lost disk
 // still works.
 func (a *Archive) checkSet() {
-	first := a.disks[0]
-	for _, d := range a.disks[1:] {
-		if !d.header.Created.Equal(first.header.Created) || d.header.Job != first.header.Job {
-			a.diags.add(DiagDiskMismatch, "%s is job %d of %s, not job %d of %s",
-				d.source.Path, d.header.Job, d.header.Created, first.header.Job, first.header.Created)
+	var last int
+	for _, d := range a.disks {
+		if d.excluded {
+			continue
 		}
-	}
-	for i, d := range a.disks {
-		if i > 0 && d.header.Disk == a.disks[i-1].header.Disk {
-			a.diags.add(DiagDiskMismatch, "%s and %s are both disk %d",
-				a.disks[i-1].source.Path, d.source.Path, d.header.Disk)
-		}
-		if i == 0 && d.header.Disk != 1 {
+		if last == 0 && d.header.Disk != 1 {
 			a.diags.add(DiagDiskMissing, "the set starts at disk %d, so disk 1 is missing", d.header.Disk)
+		} else {
+			for n := last + 1; n < d.header.Disk; n++ {
+				a.diags.add(DiagDiskMissing, "disk %d of the set is missing", n)
+			}
 		}
+		last = d.header.Disk
 	}
-	for i := 1; i < len(a.disks); i++ {
-		for n := a.disks[i-1].header.Disk + 1; n < a.disks[i].header.Disk; n++ {
-			a.diags.add(DiagDiskMissing, "disk %d of the set is missing", n)
+}
+
+// excludeStrays drops the disks the catalog does not describe. A chunk is
+// located by disk number alone, so a disk of another backup would supply its
+// own bytes for this one's files.
+func (a *Archive) excludeStrays() {
+	set := a.catDisk.header
+	byNumber := make(map[int]*diskFile, len(a.disks))
+	byNumber[set.Disk] = a.catDisk
+	for _, d := range a.disks {
+		if d == a.catDisk {
+			continue
 		}
+		if !d.header.Created.Equal(set.Created) || d.header.Job != set.Job {
+			d.excluded, d.stray = true, true
+			a.diags.add(DiagDiskMismatch, "%s is job %d of %s, not job %d of %s like the catalog in %s; it is not used, so restore it on its own",
+				d.source.Path, d.header.Job, d.header.Created, set.Job, set.Created, a.catDisk.source.Path)
+			continue
+		}
+		other, taken := byNumber[d.header.Disk]
+		if !taken {
+			byNumber[d.header.Disk] = d
+			continue
+		}
+		// Two images of one disk: keep the one with the catalog, else the
+		// longer.
+		keep, drop := other, d
+		if other != a.catDisk && d.size > other.size {
+			keep, drop = d, other
+		}
+		byNumber[d.header.Disk] = keep
+		drop.excluded = true
+		a.diags.add(DiagDiskMismatch, "%s and %s are both disk %d; using %s",
+			other.source.Path, d.source.Path, d.header.Disk, keep.source.Path)
 	}
 }
 
@@ -434,6 +470,11 @@ func scanDisks(order []*Chunk) []int {
 	var disk int
 	var end int64
 	for i, c := range order {
+		if c.lost {
+			// Its offset is unknown, so it says nothing about the disk.
+			out[i] = max(disk, 1)
+			continue
+		}
 		// An empty chunk consumes nothing, so the comparison is against where
 		// the previous chunk ended rather than where it began.
 		if disk == 0 || c.Offset < end {
@@ -486,7 +527,9 @@ func (a *Archive) sessionDisks() map[int]int {
 func (a *Archive) checkDisks() {
 	index := make(map[int]int, len(a.disks))
 	for i, d := range a.disks {
-		index[d.header.Disk] = i
+		if !d.excluded {
+			index[d.header.Disk] = i
+		}
 	}
 
 	byDisk := make(map[int][]*Chunk)
@@ -508,10 +551,16 @@ func (a *Archive) checkDisks() {
 		// The chunks of one disk tile it from the end of its header, so a
 		// chunk that does not start where the previous one ended is a break.
 		want := int64(HeaderSize)
+		var afterLost bool
 		for _, c := range chunks {
-			if c.Offset != want {
+			if c.lost {
+				afterLost = true
+				continue
+			}
+			if c.Offset != want && !afterLost {
 				a.diags.add(DiagOffsetChainBroken, "disk %d: chunk %d starts at %d, %d expected", n, c.Serial, c.Offset, want)
 			}
+			afterLost = false
 			want = max(want, c.Offset+c.CompSize)
 		}
 
@@ -548,6 +597,8 @@ func (a *Archive) resolveChunks(chunks []*Chunk, idx int, d *diskFile) {
 	dataEnd := HeaderSize + d.dataLength
 	for _, c := range chunks {
 		switch {
+		case c.lost:
+			// The row was reported when it was read.
 		case c.Offset < HeaderSize:
 			a.diags.add(DiagChunkUnplaced, "chunk %d starts at %d, inside the header of %s",
 				c.Serial, c.Offset, d.source.Path)
@@ -576,7 +627,7 @@ func (a *Archive) attachChunks() {
 		f := &a.cat.files[i]
 		known[f.Serial] = true
 		chunks := byFile[f.Serial]
-		sort.Slice(chunks, func(i, j int) bool { return chunks[i].Sequence < chunks[j].Sequence })
+		chunks = a.orderChunks(f, chunks)
 		f.Chunks = chunks
 
 		switch {
@@ -590,6 +641,9 @@ func (a *Archive) attachChunks() {
 		var unplaced int
 		for _, c := range chunks {
 			total += c.OrigSize
+			if c.Missing {
+				continue
+			}
 			if c.diskIdx < 0 && !c.Empty() {
 				unplaced++
 			}
@@ -649,6 +703,7 @@ func (a *Archive) Disks() []Disk {
 			ExpectedDataLength: d.expected,
 			FirstChunk:         d.firstChunk,
 			LastChunk:          d.lastChunk,
+			Stray:              d.stray,
 		})
 	}
 	return out

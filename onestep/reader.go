@@ -107,6 +107,10 @@ func (r *Reader) Read(p []byte) (int, error) {
 		remain := r.file.Size - r.off
 		if remain <= 0 {
 			r.finishTail()
+			if r.file.cut {
+				r.err = errors.New("onestep: the file's size and its last chunk are both lost, so it may be longer")
+				return total, r.err
+			}
 			break
 		}
 		if int64(len(p)) > remain {
@@ -249,6 +253,12 @@ func (r *Reader) openChunk(c *Chunk) error {
 		// at full length with the missing chunks marked in every affected
 		// file's map rather than stopping at the first of them.
 		missing := errors.New("its data is not on any supplied disk")
+		switch {
+		case c.Missing:
+			missing = errors.New("the catalog has no usable row for it")
+		case c.lost:
+			missing = errors.New("its catalog row does not say where its data is")
+		}
 		if r.fillChunk(missing) {
 			return nil
 		}

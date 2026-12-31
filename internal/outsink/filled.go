@@ -7,12 +7,17 @@ import (
 
 	"samuelks.com/datarescue/ddrescue"
 	"samuelks.com/datarescue/internal/humanize"
+	"samuelks.com/datarescue/internal/xio"
 )
 
 // MapSuffix is appended to a recovered file's name to form the name of its map,
 // so the tool that reads the file finds the map the same way every tool here
 // finds a sidecar.
-const MapSuffix = ".map"
+const MapSuffix = xio.MapSuffix
+
+// altMapSuffix names the map when the medium itself holds a file with the name
+// the map would take. No tool finds it as a sidecar, so the report names it.
+const altMapSuffix = ".rescue.map"
 
 // Written is the result of writing one entry, with the destination names for
 // messages.
@@ -50,7 +55,11 @@ func WriteFilled(s Sink, e Entry, open func(*ddrescue.GapLog) (io.Reader, error)
 		return Written{Dest: e.Path}, err
 	}
 	mapDest := func() (io.WriteCloser, string, error) {
-		return s.Create(Entry{Path: e.Path + MapSuffix, ModTime: e.ModTime, Origin: mapOrigin(e)})
+		w, name, err := s.Create(Entry{Path: e.Path + MapSuffix, ModTime: e.ModTime, Origin: mapOrigin(e)})
+		if errors.Is(err, ErrDuplicate) {
+			return s.Create(Entry{Path: e.Path + altMapSuffix, ModTime: e.ModTime, Origin: mapOrigin(e)})
+		}
+		return w, name, err
 	}
 	filled, err := ddrescue.Fill(out, mapDest, open)
 	w := Written{Filled: filled, Dest: dest}

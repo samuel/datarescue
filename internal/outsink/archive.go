@@ -39,12 +39,13 @@ type Archive struct {
 }
 
 // NewArchiveFile writes an archive of the given format to the file at path out,
-// or to stdout when out is "-".
-func NewArchiveFile(format, out string, force, times bool) (*Archive, error) {
+// or to stdout when out is "-". inputs are the files the run reads from, which
+// the archive may not overwrite.
+func NewArchiveFile(format, out string, force, times bool, inputs ...string) (*Archive, error) {
 	if out == "-" {
 		return NewArchive(format, os.Stdout, times)
 	}
-	f, err := xio.Create(out, force)
+	f, err := xio.Create(out, force, inputs...)
 	if err != nil {
 		return nil, err
 	}

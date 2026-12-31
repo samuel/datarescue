@@ -103,7 +103,7 @@ func buildSegIndex(r io.ReaderAt, lay layout, v Volume, diag diagFunc) *segIndex
 		limit = v.DataSize + v.DirSize + SegmentSize
 	}
 	for i := range lay.segments {
-		off := lay.headerBytes + int64(i)*SegmentSize
+		off := lay.dataStart + int64(i)*SegmentSize
 		seg := Segment{
 			Index:      i,
 			FileOffset: off,
@@ -329,7 +329,7 @@ func (x *segIndex) fixLengths(lay layout, v Volume, terminated bool, diag diagFu
 func plainSegIndex(lay layout, v Volume) *segIndex {
 	x := &segIndex{dataSegs: lay.dataSegments}
 	for i := range lay.segments {
-		off := lay.headerBytes + int64(i)*SegmentSize
+		off := lay.dataStart + int64(i)*SegmentSize
 		catalog := off >= lay.catalogStart
 		x.segs = append(x.segs, Segment{
 			Index:      i,
