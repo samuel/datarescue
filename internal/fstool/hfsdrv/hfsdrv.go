@@ -1,5 +1,4 @@
-// Package hfsdrv reads Apple HFS volumes — "Mac OS Standard", not HFS+ — for
-// the filesystem tool.
+// Package hfsdrv reads Apple HFS, HFS+ and HFSX volumes for the filesystem tool.
 package hfsdrv
 
 import (
@@ -30,12 +29,12 @@ type Driver struct {
 func New() *Driver { return &Driver{} }
 
 func (*Driver) Name() string    { return "hfs" }
-func (*Driver) Summary() string { return "Apple HFS" }
+func (*Driver) Summary() string { return "Apple HFS and HFS+" }
 
 // Flags registers the zone override.
 func (d *Driver) Flags(fs *fstool.FlagSet) {
 	fs.StringVar(&d.tz, "tz", "",
-		"the zone the disk's clock was set to, for its timestamps (default UTC)")
+		"the zone the disk's clock was set to, for the timestamps of an HFS volume (default UTC); HFS+ records UTC")
 }
 
 // ValidateFlags checks the zone name.
@@ -69,9 +68,7 @@ func (d *Driver) location() (*time.Location, error) {
 //
 // A master directory block that reads cleanly but has the wrong signature is
 // some other format. One that would not read is the case the rescue map exists
-// for. An HFS wrapper around an HFS+ volume is a third case and is reported as
-// such: it opens as an almost-empty volume, and "this disk is empty" is the
-// worst wrong answer a recovery tool can give.
+// for.
 func (*Driver) Probe(r io.ReadSeeker, off, size int64) fstool.Verdict {
 	ra, ok := r.(io.ReaderAt)
 	if !ok {
@@ -118,6 +115,9 @@ func (d *Driver) Open(im *diskimage.Image, _ any) (fstool.Volume, error) {
 	if err != nil {
 		return nil, err
 	}
+	if v.Header != nil {
+		loc = time.UTC
+	}
 	return &volume{v: v, im: im, loc: loc, size: size}, nil
 }
 
@@ -135,7 +135,7 @@ type volume struct {
 
 // Bytes is the volume's own length.
 func (vo *volume) Bytes() int64 {
-	return int64(vo.v.MDB.AllocationBlocks) * int64(vo.v.MDB.AllocationBlockSize)
+	return vo.v.Bytes()
 }
 
 func (vo *volume) Close() error { return nil }
@@ -160,12 +160,23 @@ func (vo *volume) Walk(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error)
 	if err := vo.load(); err != nil {
 		return nil, err
 	}
+	var diags []fstool.Diagnostic
+	var compressed int
 	for _, e := range vo.entries {
-		if err := fn(vo.entryFor(e)); err != nil {
-			return vo.catalogDiags(), err
+		if errors.Is(e.Err, hfs.ErrCompressed) {
+			compressed++
+		}
+		if err := fn(vo.entryFor(e, &diags)); err != nil {
+			return append(vo.catalogDiags(), diags...), err
 		}
 	}
-	return vo.catalogDiags(), nil
+	if compressed > 0 {
+		diags = append(diags, fstool.Diagnostic{
+			Kind: "compressed",
+			Text: fmt.Sprintf("%d files are stored compressed, which is not supported; their size is not known", compressed),
+		})
+	}
+	return append(vo.catalogDiags(), diags...), nil
 }
 
 func (vo *volume) catalogDiags() []fstool.Diagnostic {
@@ -177,7 +188,9 @@ func (vo *volume) catalogDiags() []fstool.Diagnostic {
 	return out
 }
 
-func (vo *volume) entryFor(e hfs.Entry) fstool.Entry {
+// entryFor converts a catalog entry. A symlink whose target will not read adds
+// to diags.
+func (vo *volume) entryFor(e hfs.Entry, diags *[]fstool.Diagnostic) fstool.Entry {
 	mode := "-rw-rw-rw-"
 	if e.IsDir {
 		mode = "drwxrwxrwx"
@@ -185,14 +198,39 @@ func (vo *volume) entryFor(e hfs.Entry) fstool.Entry {
 	if e.FinderFlags&0x1000 != 0 { // kNameLocked
 		mode = strings.ReplaceAll(mode, "w", "-")
 	}
-	return fstool.Entry{
+	if e.Permissions.FileMode != 0 {
+		mode = fstool.UnixMode(e.Permissions.FileMode)
+	}
+	out := fstool.Entry{
 		Path:    joinPath(e.Path),
 		Dir:     e.IsDir,
 		Size:    e.DataSize,
 		ModTime: e.Modified.Time(vo.loc),
 		Mode:    mode,
+		Special: e.IsDirLink || !e.IsDir && isSpecial(e.Permissions.FileMode),
 		Key:     key{e: e},
 	}
+	if e.Err != nil {
+		out.Size = -1
+	}
+	if e.IsSymlink() {
+		target, err := vo.v.ReadLink(e)
+		if err != nil {
+			target = "?" // an empty one would make the entry a file
+			*diags = append(*diags, fstool.Diagnostic{Path: out.Path, Kind: "symlink", Damage: true, Text: err.Error()})
+		}
+		out.Symlink = target
+	}
+	return out
+}
+
+// isSpecial reports whether a Unix mode is a device, a pipe or a socket.
+func isSpecial(mode uint16) bool {
+	switch mode & 0xF000 {
+	case 0x1000, 0x2000, 0x6000, 0xC000:
+		return true
+	}
+	return false
 }
 
 // joinPath renders an HFS path as the slash-separated one every command matches
@@ -270,19 +308,31 @@ func (vo *volume) Diagnostics() []fstool.Diagnostic {
 }
 
 func (vo *volume) Info(w io.Writer) error {
-	m := vo.v.MDB
 	p := func(format string, args ...any) {
 		fmt.Fprintf(w, format+"\n", args...) //nolint:errcheck // report output
 	}
-	p("Volume name:  %s", m.Label())
-	p("Created:      %s", stamp(m.CreatedTimestamp, vo.loc))
-	p("Modified:     %s", stamp(m.ModifiedTimestamp, vo.loc))
-	p("Block size:   %d bytes", m.AllocationBlockSize)
-	p("Blocks:       %d", m.AllocationBlocks)
-	p("Free blocks:  %d", m.UnusedBlocks)
+	format := vo.v.Format()
+	if vo.v.CaseSensitive() {
+		format += ", case-sensitive"
+	}
+	if vo.v.Wrapped {
+		format += ", inside an HFS volume"
+	}
+	m := &vo.v.MDB
+	created, modified, free, files, dirs := m.CreatedTimestamp, m.ModifiedTimestamp, uint32(m.UnusedBlocks), m.TotalFileCount, m.TotalDirectoryCount
+	if h := vo.v.Header; h != nil {
+		created, modified, free, files, dirs = h.CreateDate, h.ModifyDate, h.FreeBlocks, h.FileCount, h.FolderCount
+	}
+	p("Format:       %s", format)
+	p("Volume name:  %s", humanize.Printable(vo.v.Label()))
+	p("Created:      %s", stamp(created, vo.loc))
+	p("Modified:     %s", stamp(modified, vo.loc))
+	p("Block size:   %d bytes", vo.v.BlockSize())
+	p("Blocks:       %d", vo.v.Blocks())
+	p("Free blocks:  %d", free)
 	p("Size:         %s", humanize.Bytes(vo.Bytes()))
-	p("Files:        %d", m.TotalFileCount)
-	p("Directories:  %d", m.TotalDirectoryCount)
+	p("Files:        %d", files)
+	p("Directories:  %d", dirs)
 	return nil
 }
 

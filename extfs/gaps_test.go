@@ -239,7 +239,7 @@ func TestWithoutAGapLogTheReadLatches(t *testing.T) {
 	if !errors.As(err, &bre) {
 		t.Fatalf("error = %v; want a *BlockReadError", err)
 	}
-	if bre.BlockNum != ino.Block[12] {
+	if bre.BlockNum != uint64(ino.Block[12]) {
 		t.Errorf("error names block %d; want the pointer block %d", bre.BlockNum, ino.Block[12])
 	}
 	if bre.Lost != p {
@@ -387,7 +387,7 @@ func TestLatchingReadKeepsTheReadableHead(t *testing.T) {
 	if !errors.As(err, &bre) {
 		t.Fatalf("error = %v; want a *BlockReadError", err)
 	}
-	if bre.BlockNum != ino.Block[0] {
+	if bre.BlockNum != uint64(ino.Block[0]) {
 		t.Errorf("error names block %d; want the data block %d", bre.BlockNum, ino.Block[0])
 	}
 	if int64(len(got)) != bs/2 {

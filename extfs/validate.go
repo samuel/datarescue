@@ -14,8 +14,8 @@ const (
 	IssueUnreadableBlock ValidationIssueKind = "unreadable_block"
 	// IssueUnreadableInode means an inode's inode table block could not be read.
 	IssueUnreadableInode ValidationIssueKind = "unreadable_inode"
-	// IssueExtentTree means inode uses ext4 extent trees, which are not supported.
-	IssueExtentTree ValidationIssueKind = "extent_tree"
+	// IssueBadChecksum means an inode does not match its own checksum.
+	IssueBadChecksum ValidationIssueKind = "bad_checksum"
 	// IssueUnreadableBitmap means a group's inode bitmap could not be read, so
 	// every inode slot in the group was tried instead of skipping the group.
 	IssueUnreadableBitmap ValidationIssueKind = "unreadable_bitmap"
@@ -60,21 +60,16 @@ func (fs *FS) WalkInodes(includeUnallocated bool, fn func(inodeNum uint32, ino *
 			break
 		}
 
+		// nil when it is not known which inodes are free.
 		var bitmap []byte
-		if !includeUnallocated {
-			bitmap = make([]byte, fs.blkSize)
-			var err error
-			if gd.InodeBitmap == 0 {
-				// Block 0 is a sparse hole to ReadBlock, so a descriptor table
-				// that itself read as zeros would return an all-free bitmap and
-				// every inode in the group would be skipped silently. Reporting
-				// a whole group of files as an empty filesystem is wrong;
-				// treating the bitmap as all-allocated is only slower.
-				err = errors.New("the group descriptor names block 0, which cannot hold a bitmap")
-			} else {
-				err = fs.ReadBlock(gd.InodeBitmap, bitmap)
+		if gd.Flags&GroupInodeUninit != 0 {
+			if !includeUnallocated {
+				continue
 			}
-			if err != nil {
+			bitmap = make([]byte, fs.blkSize)
+		} else {
+			var err error
+			if bitmap, err = fs.inodeBitmap(gd); err != nil && !includeUnallocated {
 				// Skipping the group would lose every one of its 8192+ inodes.
 				// Treating the bitmap as all-allocated tries them all instead.
 				issues = append(issues, ValidationIssue{
@@ -82,7 +77,6 @@ func (fs *FS) WalkInodes(includeUnallocated bool, fn func(inodeNum uint32, ino *
 					Detail: fmt.Sprintf("group %d: unreadable inode bitmap, treating every inode as allocated: %s",
 						g, err),
 				})
-				bitmap = nil
 			}
 		}
 
@@ -92,12 +86,9 @@ func (fs *FS) WalkInodes(includeUnallocated bool, fn func(inodeNum uint32, ino *
 				break
 			}
 			inodeNum := uint32(num) //nolint:gosec // num was just bounded by InodesCount, itself a uint32
-			if bitmap != nil {
-				byteIdx := int(i / 8)
-				bitIdx := i % 8
-				if byteIdx < len(bitmap) && bitmap[byteIdx]&(1<<bitIdx) == 0 {
-					continue
-				}
+			free := int(i/8) < len(bitmap) && bitmap[i/8]&(1<<(i%8)) == 0
+			if free && !includeUnallocated {
+				continue
 			}
 			ino, err := fs.ReadInode(inodeNum)
 			if err != nil {
@@ -108,12 +99,43 @@ func (fs *FS) WalkInodes(includeUnallocated bool, fn func(inodeNum uint32, ino *
 				})
 				continue
 			}
+			if free && ino.BadChecksum {
+				continue // it never held an inode of this volume
+			}
 			if err := fn(inodeNum, ino); err != nil {
 				return issues, err
 			}
 		}
 	}
 	return issues, nil
+}
+
+// inodeBitmap reads a group's inode bitmap.
+func (fs *FS) inodeBitmap(gd GroupDescriptor) ([]byte, error) {
+	if gd.InodeBitmap == 0 {
+		// Block 0 is a sparse hole to ReadBlock, so a descriptor table that
+		// itself read as zeros would yield an all-free bitmap, reporting a whole
+		// group of files as an empty filesystem.
+		return nil, errors.New("the group descriptor names block 0, which cannot hold a bitmap")
+	}
+	bitmap := make([]byte, fs.blkSize)
+	if err := fs.ReadBlock(gd.InodeBitmap, bitmap); err != nil {
+		return nil, err
+	}
+	if !fs.bitmapOK(gd, bitmap) {
+		return nil, errors.New("it does not match its checksum")
+	}
+	return bitmap, nil
+}
+
+// bitmapOK checks a group's inode bitmap against the sum in its descriptor.
+func (fs *FS) bitmapOK(gd GroupDescriptor, bitmap []byte) bool {
+	if !fs.sb.hasChecksums() || gd.sumBits == 0 {
+		return true
+	}
+	sum := crc32c(fs.sb.checksumSeed, bitmap[:min(int(fs.sb.InodesPerGroup+7)/8, len(bitmap))])
+	shift := 32 - gd.sumBits
+	return sum<<shift == gd.bitmapSum<<shift
 }
 
 // ValidateFS reads every allocated inode and streams its data blocks,
@@ -124,10 +146,9 @@ func (fs *FS) ValidateFS() (*ValidationResult, error) {
 	issues, err := fs.WalkInodes(false, func(inodeNum uint32, ino *Inode) error {
 		result.ReadableInodes++
 
-		if ino.Flags&InodeFlagExtents != 0 {
-			result.addIssue(inodeNum, IssueExtentTree,
-				fmt.Sprintf("inode %d uses ext4 extent trees (not supported)", inodeNum))
-			return nil
+		if ino.BadChecksum {
+			result.addIssue(inodeNum, IssueBadChecksum,
+				fmt.Sprintf("inode %d does not match its checksum", inodeNum))
 		}
 		if ino.IsDir() {
 			// A malformed entry chain costs only its own block; record it.

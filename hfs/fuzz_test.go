@@ -10,9 +10,9 @@ import (
 
 // testfixtureBytes returns the fixture image, or nil when it is absent. A fuzz
 // corpus seed is optional, so this must not fail the target.
-func testfixtureBytes(f *testing.F) []byte {
+func testfixtureBytes(f *testing.F, path string) []byte {
 	f.Helper()
-	file, err := os.Open(testImagePath)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
@@ -32,12 +32,13 @@ func testfixtureBytes(f *testing.F) []byte {
 // reconstruction — from raw bytes. Every offset the node walker derives comes
 // off the disc, so every panic it can reach is reachable this way.
 func FuzzVolume(f *testing.F) {
-	f.Add(testfixtureBytes(f))
+	f.Add(testfixtureBytes(f, testImagePath))
+	f.Add(testfixtureBytes(f, "testdata/hfsplus-small.img.gz"))
 	f.Add(make([]byte, 4096))
 	f.Add([]byte{})
 	// A volume whose primary master directory block is gone, which sends Open
 	// to the spare at the far end of the image.
-	if fixture := testfixtureBytes(f); fixture != nil {
+	if fixture := testfixtureBytes(f, testImagePath); fixture != nil {
 		broken := append([]byte(nil), fixture...)
 		clear(broken[mdbOffset : mdbOffset+8])
 		f.Add(broken)
@@ -48,7 +49,7 @@ func FuzzVolume(f *testing.F) {
 		if err != nil {
 			return
 		}
-		_ = v.MDB.Label()
+		_ = v.Label()
 		entries, _, err := v.List()
 		if err != nil {
 			return
@@ -101,6 +102,9 @@ func FuzzVolume(f *testing.F) {
 				// Bound the read: the size is a disk field.
 				buf := make([]byte, 4096)
 				_, _ = r.Read(buf)
+			}
+			if e.IsSymlink() {
+				_, _ = v.ReadLink(e)
 			}
 			_ = e.FinderInfo()
 			_ = e.Type.String()

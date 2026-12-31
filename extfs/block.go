@@ -11,7 +11,7 @@ import (
 
 // BlockReadError reports a filesystem block that could not be read.
 type BlockReadError struct {
-	BlockNum uint32
+	BlockNum uint64
 	// Lost is how many logical blocks of the file were lost: one for a data
 	// block or, for a pointer block, every block whose address it held, since
 	// those addresses are lost with it.
@@ -39,8 +39,8 @@ const retryUnit = 512
 var errBlockRange = errors.New("block number is past the end of the filesystem")
 
 // checkBlock reports errBlockRange for a block the filesystem does not have.
-func (fs *FS) checkBlock(blockNum int64) error {
-	if blockNum >= int64(fs.sb.BlocksCount) {
+func (fs *FS) checkBlock(blockNum uint64) error {
+	if blockNum >= fs.sb.BlocksCount {
 		return errBlockRange
 	}
 	return nil
@@ -48,7 +48,7 @@ func (fs *FS) checkBlock(blockNum int64) error {
 
 // ReadBlock reads one filesystem block into buf, which must be BlockSize() long.
 // Block 0 is a sparse hole and zero-fills buf without any I/O.
-func (fs *FS) ReadBlock(blockNum uint32, buf []byte) error {
+func (fs *FS) ReadBlock(blockNum uint64, buf []byte) error {
 	if len(buf) != fs.blkSize {
 		return fmt.Errorf("extfs: ReadBlock: buf size %d != block size %d", len(buf), fs.blkSize)
 	}
@@ -56,19 +56,19 @@ func (fs *FS) ReadBlock(blockNum uint32, buf []byte) error {
 		clear(buf)
 		return nil
 	}
-	if err := fs.checkBlock(int64(blockNum)); err != nil {
+	if err := fs.checkBlock(blockNum); err != nil {
 		return err
 	}
 	return fs.readAt(fs.blockOffset(blockNum), buf)
 }
 
 // blockOffset is where a block starts, relative to the FS start.
-func (fs *FS) blockOffset(blockNum uint32) int64 {
-	return int64(blockNum) * int64(fs.blkSize)
+func (fs *FS) blockOffset(blockNum uint64) int64 {
+	return int64(blockNum) * int64(fs.blkSize) //nolint:gosec // every block number is checked against the volume first
 }
 
 // readIndirBlock reads a block as a list of little-endian uint32 block pointers.
-func (fs *FS) readIndirBlock(blockNum uint32) ([]uint32, error) {
+func (fs *FS) readIndirBlock(blockNum uint64) ([]uint32, error) {
 	buf := make([]byte, fs.blkSize)
 	if err := fs.ReadBlock(blockNum, buf); err != nil {
 		return nil, err
@@ -105,7 +105,11 @@ type InodeReader struct {
 
 	// cache holds parsed pointer blocks so sequential reads through a large file
 	// do not re-read them.
-	cache map[uint32][]uint32
+	cache map[uint64][]uint32
+
+	// root and nodes are the parsed extent tree nodes of a file that has one.
+	root  *extentNode
+	nodes map[uint64]*extentNode
 
 	// fill, when armed, makes a failed read deliver zeros for what it could not
 	// recover and continue. This is safe because the hole's length is computed,
@@ -177,7 +181,7 @@ func (r *InodeReader) Read(p []byte) (int, error) {
 		}
 		if sp.phys == 0 {
 			clear(r.buf) // sparse hole
-		} else if err := r.fs.checkBlock(int64(sp.phys)); err != nil {
+		} else if err := r.fs.checkBlock(sp.phys); err != nil {
 			err = &BlockReadError{BlockNum: sp.phys, Lost: 1, Err: err}
 			if !r.fill.Filling() {
 				r.err = err
@@ -234,15 +238,15 @@ func (r *InodeReader) startZeroRun(sp blockSpan) {
 // data is unknown but the range is not, so a filling reader can insert the
 // right number of zeros and stay aligned with the rest of the file.
 type blockSpan struct {
-	phys  uint32 // the data block, when the lookup resolved
-	indir uint32 // the pointer block that would not read
+	phys  uint64 // the data block, when the lookup resolved
+	indir uint64 // the pointer block that would not read
 	first int64  // the first logical block that block addressed
 	count int64  // how many it addressed; 0 when there is no span to measure
 	err   error
 }
 
 // lostPointerBlock is the span for a pointer block that would not read.
-func lostPointerBlock(indirPhys uint32, first, count int64, err error) blockSpan {
+func lostPointerBlock(indirPhys uint64, first, count int64, err error) blockSpan {
 	return blockSpan{
 		indir: indirPhys,
 		first: first,
@@ -256,6 +260,9 @@ func lostPointerBlock(indirPhys uint32, first, count int64, err error) blockSpan
 // blocks that block addressed. ino.Size is disk-controlled, so logBlk can exceed
 // what the block pointers can address; every level is bounded.
 func (r *InodeReader) resolveBlock(logBlk int64) blockSpan {
+	if r.ino.Flags&InodeFlagExtents != 0 {
+		return r.resolveExtent(logBlk)
+	}
 	// Arithmetic is int64 because p*p*p overflows uint32 for any block size
 	// above 1 KiB, and so does the last logical block a triple indirect reaches.
 	p := int64(r.fs.ptrsPerBlock())
@@ -269,46 +276,46 @@ func (r *InodeReader) resolveBlock(logBlk int64) blockSpan {
 		return blockSpan{err: fmt.Errorf("extfs: negative logical block %d", logBlk)}
 	}
 	if blk < b1 {
-		return blockSpan{phys: r.ino.Block[blk]}
+		return blockSpan{phys: uint64(r.ino.Block[blk])}
 	}
 	blk -= b1
 
 	if blk < p {
-		return r.resolveIndir(r.ino.Block[12], blk, b1, p)
+		return r.resolveIndir(uint64(r.ino.Block[12]), blk, b1, p)
 	}
 	blk -= p
 
 	if blk < p*p {
-		outer, err := r.cachedIndir(r.ino.Block[13])
+		outer, err := r.cachedIndir(uint64(r.ino.Block[13]))
 		if err != nil {
-			return lostPointerBlock(r.ino.Block[13], b2, p*p, err)
+			return lostPointerBlock(uint64(r.ino.Block[13]), b2, p*p, err)
 		}
 		i := blk / p
-		return r.resolveIndir(outer[i], blk%p, b2+i*p, p)
+		return r.resolveIndir(uint64(outer[i]), blk%p, b2+i*p, p)
 	}
 	blk -= p * p
 
 	if blk >= p*p*p {
 		return blockSpan{err: fmt.Errorf("extfs: logical block %d is beyond the triple-indirect range", logBlk)}
 	}
-	outer, err := r.cachedIndir(r.ino.Block[14])
+	outer, err := r.cachedIndir(uint64(r.ino.Block[14]))
 	if err != nil {
-		return lostPointerBlock(r.ino.Block[14], b3, p*p*p, err)
+		return lostPointerBlock(uint64(r.ino.Block[14]), b3, p*p*p, err)
 	}
 	i := blk / (p * p)
-	mid, err := r.cachedIndir(outer[i])
+	mid, err := r.cachedIndir(uint64(outer[i]))
 	if err != nil {
-		return lostPointerBlock(outer[i], b3+i*p*p, p*p, err)
+		return lostPointerBlock(uint64(outer[i]), b3+i*p*p, p*p, err)
 	}
 	j := (blk / p) % p
-	return r.resolveIndir(mid[j], blk%p, b3+i*p*p+j*p, p)
+	return r.resolveIndir(uint64(mid[j]), blk%p, b3+i*p*p+j*p, p)
 }
 
 // resolveIndir reads an indirect pointer block (when non-zero) and returns the
 // physical block pointer at index idx within it. first and count are the run of
 // logical blocks that pointer block addresses; the reader needs them when the
 // block will not read.
-func (r *InodeReader) resolveIndir(indirPhys uint32, idx, first, count int64) blockSpan {
+func (r *InodeReader) resolveIndir(indirPhys uint64, idx, first, count int64) blockSpan {
 	if indirPhys == 0 {
 		return blockSpan{} // sparse: the entire indirect range is a hole
 	}
@@ -319,10 +326,10 @@ func (r *InodeReader) resolveIndir(indirPhys uint32, idx, first, count int64) bl
 	if idx < 0 || idx >= int64(len(ptrs)) {
 		return blockSpan{err: fmt.Errorf("extfs: pointer index %d out of range in block %d", idx, indirPhys)}
 	}
-	return blockSpan{phys: ptrs[idx]}
+	return blockSpan{phys: uint64(ptrs[idx])}
 }
 
-func (r *InodeReader) cachedIndir(physBlk uint32) ([]uint32, error) {
+func (r *InodeReader) cachedIndir(physBlk uint64) ([]uint32, error) {
 	if physBlk == 0 {
 		return make([]uint32, r.fs.ptrsPerBlock()), nil // sparse indirect block
 	}
@@ -343,17 +350,14 @@ func (r *InodeReader) cachedIndir(physBlk uint32) ([]uint32, error) {
 // ReadInodeData streams an inode's file data. Sparse blocks produce zero bytes.
 // Read hands over the readable head of an unreadable block and then returns a
 // *BlockReadError, leaving everything delivered before it valid;
-// InodeReader.Fill switches it to zero-filling past the damage instead. Inodes
-// using ext4 extent trees or inline data are refused here rather than on first
-// read, since neither holds block pointers.
+// InodeReader.Fill switches it to zero-filling past the damage instead.
 func (fs *FS) ReadInodeData(ino *Inode) (*InodeReader, error) {
-	if ino.Flags&InodeFlagExtents != 0 {
-		return nil, errors.New("extfs: inode uses ext4 extent trees (not supported)")
-	}
-	// An inline-data inode stores file content in the i_block array; reading
-	// those bytes as block pointers would return silent garbage.
 	if ino.Flags&InodeFlagInline != 0 {
-		return nil, errors.New("extfs: inode uses ext4 inline data (not supported)")
+		r := &InodeReader{fs: fs, ino: ino, remain: ino.Size, total: ino.Size, left: ino.inline}
+		if ino.Size > int64(len(ino.inline)) {
+			r.err = errInlineCut
+		}
+		return r, nil
 	}
 	return &InodeReader{
 		fs:     fs,
@@ -361,6 +365,7 @@ func (fs *FS) ReadInodeData(ino *Inode) (*InodeReader, error) {
 		remain: ino.Size,
 		total:  ino.Size,
 		buf:    make([]byte, fs.blkSize),
-		cache:  make(map[uint32][]uint32),
+		cache:  make(map[uint64][]uint32),
+		nodes:  make(map[uint64]*extentNode),
 	}, nil
 }

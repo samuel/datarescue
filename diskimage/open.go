@@ -12,6 +12,7 @@ import (
 
 	"samuelks.com/datarescue/apm"
 	"samuelks.com/datarescue/ddrescue"
+	"samuelks.com/datarescue/gpt"
 	"samuelks.com/datarescue/img86f"
 	"samuelks.com/datarescue/internal/compressed"
 	"samuelks.com/datarescue/mbr"
@@ -66,6 +67,26 @@ type Options struct {
 	// against a 32-byte string — and collapsing them behind an interface is
 	// more machinery than three call sites justify.
 	APMPartitionMatches func(partitionType string) bool
+	// inspect is told of every candidate, and none is accepted.
+	inspect func(*Image)
+}
+
+// Survey calls fn with every place in the image at path where a volume can
+// start, in the order Open tries them, without choosing one. An image can hold
+// several: a hybrid disc has one filesystem for each kind of computer. The
+// Image is only good during the call.
+func Survey(path string, opts Options, fn func(*Image)) error {
+	opts.Offset, opts.Partition = -1, 0
+	opts.Accept, opts.PartitionMatches, opts.APMPartitionMatches = nil, nil, nil
+	opts.inspect = fn
+	im, err := Open(path, opts)
+	if err == nil {
+		return im.Close()
+	}
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // Image is a located filesystem: a reader positioned over the whole image and
@@ -82,6 +103,9 @@ type Image struct {
 	Size int64
 	// Source describes where the filesystem was found, for diagnostics.
 	Source string
+	// Partition is the number that selects the volume's partition, or 0 when it
+	// is not in one or its partition cannot be selected.
+	Partition int
 	// MapPath is the ddrescue map the image was opened through, empty when
 	// there was none. Blocks holds its contents, which tell whether a range of
 	// the image is data or a hole the rescue never filled.
@@ -278,7 +302,7 @@ func locate(r io.ReadSeeker, closer io.Closer, size int64, opts Options) (*Image
 		}
 		return &Image{Reader: r, Offset: opts.Offset, Size: size, Source: fmt.Sprintf("offset %d", opts.Offset), closer: closer}, nil
 	}
-	c := &candidates{r: r, closer: closer, accept: opts.Accept}
+	c := &candidates{r: r, closer: closer, accept: opts.Accept, inspect: opts.inspect}
 	im, err := c.locate(size, opts)
 	if im != nil {
 		return im, nil
@@ -294,12 +318,18 @@ type candidates struct {
 	r      io.ReadSeeker
 	closer io.Closer
 	accept func(io.ReadSeeker, int64, int64) Match
+	// inspect replaces accept in a survey.
+	inspect func(*Image)
 	// spare is the first SpareMatch.
 	spare *Image
 }
 
 // try returns im, a possible volume, if it matches fully.
 func (c *candidates) try(im *Image) *Image {
+	if c.inspect != nil {
+		c.inspect(im)
+		return nil
+	}
 	match := FullMatch
 	if c.accept != nil {
 		match = c.accept(im.Reader, im.Offset, im.Size-im.Offset)
@@ -331,14 +361,104 @@ func (c *candidates) locate(size int64, opts Options) (*Image, error) {
 		return nil, ErrNotFound
 	}
 
-	// The Apple partition map is tried first. On a disk carrying only one
+	// The Apple partition map is tried first, then the GUID partition table, whose
+	// disks have an MBR that covers it. On a disk carrying only one
 	// scheme the other's probe costs two 512-byte reads and stops, so the order
 	// only decides a hybrid disc that carries both — and there the Apple map is
 	// the one describing the Mac volumes.
-	if im, err := c.locateAPM(ra, size, opts); im != nil || err != nil {
-		return im, err
+	//
+	// A table that leads to nothing sends the search on to the next, and the
+	// first one's failure is what is reported when none does.
+	var issues []Issue
+	var firstErr error
+	for _, scheme := range []func(io.ReaderAt, int64, Options) (*Image, error){c.locateAPM, c.locateGPT, c.locateMBR} {
+		im, err := scheme(ra, size, opts)
+		if im != nil {
+			im.Issues = append(issues, im.Issues...)
+			return im, nil
+		}
+		if err == nil {
+			continue
+		}
+		if opts.Partition > 0 || !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		if te, ok := errors.AsType[*tableError](err); ok {
+			issues = append(issues, te.issues...)
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
+	return nil, firstErr
+}
 
+// locateGPT looks for the filesystem in a GUID partition table. It returns a nil
+// image and a nil error when the disk has none.
+func (c *candidates) locateGPT(ra io.ReaderAt, size int64, opts Options) (*Image, error) {
+	t, err := gpt.Read(ra, size)
+	switch {
+	case errors.Is(err, gpt.ErrNotGPT):
+		return nil, nil
+	case err != nil:
+		return nil, &tableError{
+			issues: []Issue{{Text: err.Error(), Damage: true}},
+			err:    fmt.Errorf("%w: the GUID partition table is lost", ErrNotFound),
+		}
+	}
+	issues := make([]Issue, 0, len(t.Issues))
+	for _, is := range t.Issues {
+		issues = append(issues, Issue{Text: "GUID partition table: " + is.Text, Damage: true})
+	}
+	image := func(p *gpt.Partition) *Image {
+		source := fmt.Sprintf("GPT partition %d (%s", p.Index, p.Type.TypeName())
+		if p.Name != "" {
+			source += fmt.Sprintf(", %q", p.Name)
+		}
+		return &Image{
+			Reader:    c.r,
+			Offset:    p.Offset,
+			Size:      p.Offset + p.Size,
+			Source:    source + ")",
+			Partition: p.Index,
+			Issues:    issues,
+			closer:    c.closer,
+		}
+	}
+	if opts.Partition > 0 {
+		for i := range t.Partitions {
+			if t.Partitions[i].Index == opts.Partition {
+				return image(&t.Partitions[i]), nil
+			}
+		}
+		for _, is := range t.Issues {
+			if is.Entry == opts.Partition {
+				// Asking for it was not a mistake.
+				return nil, fmt.Errorf("diskimage: partition %d cannot be located: %s", opts.Partition, is.Text)
+			}
+		}
+		return nil, fmt.Errorf("%w: partition %d in the GUID partition table", ErrNoSuchPartition, opts.Partition)
+	}
+	// The EFI system partition is usually first and rarely the one wanted.
+	for _, system := range []bool{false, true} {
+		for i := range t.Partitions {
+			p := &t.Partitions[i]
+			if (p.Type.String() == gpt.EFISystem) != system {
+				continue
+			}
+			if im := c.try(image(p)); im != nil {
+				return im, nil
+			}
+		}
+	}
+	return nil, &tableError{
+		issues: issues,
+		err:    fmt.Errorf("%w: the GUID partition table lists no partition holding one", ErrNotFound),
+	}
+}
+
+// locateMBR looks for the filesystem in the MBR's partitions.
+func (c *candidates) locateMBR(ra io.ReaderAt, _ int64, opts Options) (*Image, error) {
 	parts, err := mbr.Partitions(ra)
 	var issues []Issue
 	if errors.Is(err, mbr.ErrChain) {
@@ -385,17 +505,18 @@ func (c *candidates) locate(size int64, opts Options) (*Image, error) {
 
 // mbrImage describes a volume in an MBR partition.
 func (c *candidates) mbrImage(p *mbr.Entry, issues []Issue) *Image {
-	kind := "partition"
+	kind, number := "partition", p.Index
 	if p.Logical {
-		kind = "logical partition"
+		kind, number = "logical partition", 0
 	}
 	return &Image{
-		Reader: c.r,
-		Offset: p.Offset(),
-		Size:   mbrEnd(p),
-		Source: fmt.Sprintf("%s %d (%s)", kind, p.Index, mbr.TypeName(p.PartitionType)),
-		Issues: issues,
-		closer: c.closer,
+		Partition: number,
+		Reader:    c.r,
+		Offset:    p.Offset(),
+		Size:      mbrEnd(p),
+		Source:    fmt.Sprintf("%s %d (%s)", kind, p.Index, mbr.TypeName(p.PartitionType)),
+		Issues:    issues,
+		closer:    c.closer,
 	}
 }
 
@@ -409,7 +530,7 @@ func mbrEnd(p *mbr.Entry) int64 {
 
 // locateAPM looks for the filesystem in an Apple partition map. It returns a
 // nil image and a nil error when the disk carries no such map, which sends the
-// caller on to the MBR.
+// caller on to the next kind of table.
 func (c *candidates) locateAPM(ra io.ReaderAt, size int64, opts Options) (*Image, error) {
 	m, err := apm.ReadMap(ra, size)
 	if err != nil {
@@ -480,12 +601,13 @@ func apmImage(r io.ReadSeeker, closer io.Closer, e *apm.Entry, issues []Issue) *
 		source += fmt.Sprintf(", %q", name)
 	}
 	return &Image{
-		Reader: r,
-		Offset: e.Offset(),
-		Size:   e.Offset() + e.Size(),
-		Source: source + ")",
-		Issues: issues,
-		closer: closer,
+		Reader:    r,
+		Offset:    e.Offset(),
+		Size:      e.Offset() + e.Size(),
+		Source:    source + ")",
+		Partition: e.Index,
+		Issues:    issues,
+		closer:    closer,
 	}
 }
 

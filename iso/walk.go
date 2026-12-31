@@ -43,7 +43,7 @@ const (
 type walker struct {
 	r       *Reader
 	fn      func(DirEntry) error
-	joliet  bool
+	tree    treeKind
 	rr      bool // the tree's records carry Rock Ridge entries
 	rrSkip  int  // the System Use skip count the tree's SP entry gives
 	recurse bool
@@ -88,7 +88,7 @@ func (r *Reader) Walk(fn func(DirEntry) error) error {
 
 func (r *Reader) newWalker(fn func(DirEntry) error, recurse bool) *walker {
 	t := r.walkedRR()
-	return &walker{r: r, fn: fn, joliet: r.UsesJoliet(), rr: t.present, rrSkip: t.skip,
+	return &walker{r: r, fn: fn, tree: r.walked(), rr: t.present, rrSkip: t.skip,
 		recurse: recurse, visited: make(map[int64]bool)}
 }
 
@@ -305,12 +305,12 @@ func (d *dirWalk) record(rec []byte) error {
 			}
 			return nil
 		}
-		if err := d.endChain(fmt.Sprintf("is followed by %q instead of its next extent", w.r.decodeName(rec, nameLen, w.joliet))); err != nil {
+		if err := d.endChain(fmt.Sprintf("is followed by %q instead of its next extent", w.r.decodeName(rec, nameLen, w.tree))); err != nil {
 			return err
 		}
 	}
 
-	name := w.r.decodeName(rec, nameLen, w.joliet)
+	name := w.r.decodeName(rec, nameLen, w.tree)
 	fullPath := d.path + name
 	e := DirEntry{IsDir: isDir, StartLBA: ext.LBA, Size: ext.Size, Associated: flags&flagAssociated != 0}
 	if t, err := parseRecordTime(rec[18:25]); err != nil {
@@ -410,19 +410,29 @@ func (d *dirWalk) relocatedDir(e DirEntry, fullPath string, lba int64) error {
 }
 
 // decodeName returns the filename from a directory record, decoding UCS-2 BE
-// for Joliet and ASCII otherwise.
-func (r *Reader) decodeName(rec []byte, nameLen int, joliet bool) string {
+// for Joliet. The version number after a ";" is not part of the name.
+func (r *Reader) decodeName(rec []byte, nameLen int, kind treeKind) string {
 	raw := rec[33 : 33+nameLen]
-	var name string
-	if joliet {
-		name = decodeUCS2(raw)
-		// A semicolon is an ordinary character in a Joliet name unless a version
-		// number follows it.
+	name := string(raw)
+	if kind == treePrimary && r.sharedEnhanced {
+		kind = treeEnhanced
+	}
+	switch kind {
+	case treeJoliet, treeEnhanced:
+		if kind == treeJoliet {
+			name = decodeUCS2(raw)
+		}
+		// A semicolon is an ordinary character in these unless a version number
+		// follows it.
 		if i := strings.LastIndex(name, ";"); i >= 0 && isDigits(name[i+1:]) {
 			name = name[:i]
+			if kind == treeEnhanced {
+				// Only the older rules, which still apply when such a volume
+				// shares its tree, write a version, and with it the dot.
+				name = strings.TrimSuffix(name, ".")
+			}
 		}
-	} else {
-		name = string(raw)
+	case treePrimary, treeCount:
 		if i := strings.Index(name, ";"); i >= 0 {
 			name = name[:i]
 		}

@@ -35,7 +35,7 @@ func (d *Driver) Flags(fs *fstool.FlagSet) {
 	fs.IntVar(&d.sectorSize, "sector-size", 0,
 		"bytes per sector: 2048 (cooked), 2352 (raw) or 2336 (Mode 2 without its header); 0 probes them all")
 	fs.StringVar(&d.names, "names", "",
-		"names to use: joliet, rockridge or iso (8.3); empty picks the best the disc has")
+		"names to use: joliet, rockridge, enhanced (ISO 9660:1999) or iso (8.3); empty picks the best the disc has")
 }
 
 // ValidateFlags checks the sector size and the names.
@@ -43,8 +43,8 @@ func (d *Driver) ValidateFlags() error {
 	if d.sectorSize != 0 && !slices.Contains(iso.SectorSizes, d.sectorSize) {
 		return fmt.Errorf("-sector-size %d: must be 2048, 2352 or 2336", d.sectorSize)
 	}
-	if d.names != "" && !slices.Contains([]string{"joliet", "rockridge", "iso"}, d.names) {
-		return fmt.Errorf("-names %q: must be joliet, rockridge or iso", d.names)
+	if d.names != "" && !slices.Contains([]string{"joliet", "rockridge", "enhanced", "iso"}, d.names) {
+		return fmt.Errorf("-names %q: must be joliet, rockridge, enhanced or iso", d.names)
 	}
 	return nil
 }
@@ -64,7 +64,7 @@ func (d *Driver) Probe(r io.ReadSeeker, off, _ int64) fstool.Verdict {
 	}
 	rd, err := d.open(io.NewSectionReader(ra, off, math.MaxInt64-off))
 	switch {
-	case err == nil && rd.FromJoliet:
+	case err == nil && rd.PrimaryLost:
 		return fstool.RecognizedBySpare(rd)
 	case err == nil:
 		return fstool.Recognized(rd)
@@ -163,42 +163,12 @@ func entryFor(e iso.DirEntry) fstool.Entry {
 		Dir:     e.IsDir,
 		Size:    e.Size,
 		ModTime: e.ModTime,
-		Mode:    modeString(e.Mode),
+		Mode:    fstool.ModeString(e.Mode),
 		Symlink: e.Symlink,
 		// A Rock Ridge device node, pipe or socket has no data to extract.
 		Special: e.Mode&(fs.ModeDevice|fs.ModeNamedPipe|fs.ModeSocket) != 0,
 		Key:     key{e: e},
 	}
-}
-
-// modeString renders a mode the way ls does: a type character, then the
-// permission bits.
-func modeString(m fs.FileMode) string {
-	var b strings.Builder
-	switch {
-	case m.IsDir():
-		b.WriteByte('d')
-	case m&fs.ModeSymlink != 0:
-		b.WriteByte('l')
-	case m&fs.ModeCharDevice != 0:
-		b.WriteByte('c')
-	case m&fs.ModeDevice != 0:
-		b.WriteByte('b')
-	case m&fs.ModeNamedPipe != 0:
-		b.WriteByte('p')
-	case m&fs.ModeSocket != 0:
-		b.WriteByte('s')
-	default:
-		b.WriteByte('-')
-	}
-	for i := 8; i >= 0; i-- {
-		if m&(1<<i) != 0 {
-			b.WriteByte("rwx"[(8-i)%3])
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	return b.String()
 }
 
 // Lookup resolves a path by reading only the directories along it. A name
@@ -309,6 +279,7 @@ func (v *volume) Info(w io.Writer) error {
 	p("Sector size:   %d bytes (%s)", v.r.SectorSize(), sectorKind(v.r.Geometry()))
 	p("Sectors:       %d", v.r.TotalSectors())
 	p("Joliet:        %s", yesNo(v.r.HasJoliet()))
+	p("Enhanced:      %s", yesNo(v.r.HasEnhanced()))
 	p("Rock Ridge:    %s", yesNo(v.r.HasRockRidge()))
 	p("Names:         %s", v.r.Names())
 	return nil

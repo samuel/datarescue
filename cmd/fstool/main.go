@@ -1,5 +1,5 @@
 // Command fstool inspects and extracts from the filesystems this toolkit reads
-// inside a disk image: FAT, ext2/ext3, ISO 9660 and Apple HFS.
+// inside a disk image: FAT, ext2/ext3, ISO 9660, UDF and Apple HFS and HFS+.
 //
 // It probes the image for a filesystem rather than making the operator specify
 // one. With a directory of rescued images, the operator should not have to
@@ -14,6 +14,7 @@ import (
 	"samuelks.com/datarescue/internal/fstool/fatdrv"
 	"samuelks.com/datarescue/internal/fstool/hfsdrv"
 	"samuelks.com/datarescue/internal/fstool/isodrv"
+	"samuelks.com/datarescue/internal/fstool/udfdrv"
 	"samuelks.com/datarescue/internal/subcmd"
 )
 
@@ -24,14 +25,17 @@ const tool = "fstool"
 // It lives here rather than in internal/fstool because each driver package
 // imports internal/fstool, so putting the list there would be an import cycle.
 //
-// Drivers are ordered by how specific their format's signature is. "CD001"
+// UDF is first because a disc that also has an ISO 9660 tree holds the same
+// files in both, and the UDF one has the full names and sizes.
+//
+// The rest are ordered by how specific their format's signature is. "CD001"
 // five bytes into a fixed sector cannot plausibly be anything else. HFS's 'BD'
 // and ext2's 0xEF53 are each checked against the geometry they imply. FAT
 // accepts the loosest evidence, a boot sector with a plausible parameter block,
 // so it goes last as the fallback. A hybrid disc with both an ISO 9660 and an
 // HFS volume is therefore reported as ISO, and -fs hfs reaches the HFS side.
 func drivers() []fstool.Driver {
-	return []fstool.Driver{isodrv.New(), hfsdrv.New(), extdrv.New(), fatdrv.New()}
+	return []fstool.Driver{udfdrv.New(), isodrv.New(), hfsdrv.New(), extdrv.New(), fatdrv.New()}
 }
 
 func main() {

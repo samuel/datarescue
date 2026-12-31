@@ -17,17 +17,17 @@ func (fs *FS) ReadLink(ino *Inode) (string, error) {
 	if ino.Size <= 0 || ino.Size > int64(fs.blkSize) {
 		return "", fmt.Errorf("extfs: a symlink target cannot be %d bytes", ino.Size)
 	}
+	if ino.Flags&InodeFlagInline != 0 && ino.Size > int64(len(ino.inline)) {
+		return "", errInlineCut
+	}
 	// An extended attribute block is counted in Blocks and holds no data.
 	blocks := int64(ino.Blocks)
 	if ino.FileACL != 0 {
 		blocks -= int64(fs.blkSize) / 512
 	}
 	var target []byte
-	if blocks <= 0 && ino.Size < int64(binary.Size(ino.Block)) {
-		for _, b := range ino.Block {
-			target = binary.LittleEndian.AppendUint32(target, b)
-		}
-		target = target[:ino.Size]
+	if ino.Flags&(InodeFlagExtents|InodeFlagInline) == 0 && blocks <= 0 && ino.Size < int64(binary.Size(ino.Block)) {
+		target = ino.rawBlock()[:ino.Size]
 	} else {
 		r, err := fs.ReadInodeData(ino)
 		if err != nil {

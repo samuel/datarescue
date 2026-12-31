@@ -38,12 +38,10 @@ const maxPathTable = 1 << 22
 
 // pathTable returns the records of the tree being read, from the copy that
 // yields the most.
-func (r *Reader) pathTable(joliet bool) []pathRecord {
-	i, loc := 0, r.pathTables
-	if joliet {
-		i, loc = 1, r.jolietPathTables
-	}
-	r.pathOnce[i].Do(func() {
+func (r *Reader) pathTable(kind treeKind) []pathRecord {
+	t := &r.trees[kind]
+	loc := t.pathTables
+	t.pathOnce.Do(func() {
 		for _, c := range []struct {
 			lba   int64
 			order binary.ByteOrder
@@ -56,21 +54,21 @@ func (r *Reader) pathTable(joliet bool) []pathRecord {
 			if c.lba == 0 {
 				continue
 			}
-			recs, whole := r.readPathTable(c.lba, min(loc.size, maxPathTable), c.order, joliet)
-			if len(recs) > len(r.pathRecords[i]) {
-				r.pathRecords[i] = recs
+			recs, whole := r.readPathTable(c.lba, min(loc.size, maxPathTable), c.order, kind)
+			if len(recs) > len(t.pathRecords) {
+				t.pathRecords = recs
 			}
 			if whole {
 				break
 			}
 		}
 	})
-	return r.pathRecords[i]
+	return t.pathRecords
 }
 
 // readPathTable reads one copy. Its records vary in length, so nothing after a
 // lost sector can be placed.
-func (r *Reader) readPathTable(lba, size int64, order binary.ByteOrder, joliet bool) (recs []pathRecord, whole bool) {
+func (r *Reader) readPathTable(lba, size int64, order binary.ByteOrder, kind treeKind) (recs []pathRecord, whole bool) {
 	var data []byte
 	whole = true
 	for ; int64(len(data)) < size; lba++ {
@@ -88,7 +86,7 @@ func (r *Reader) readPathTable(lba, size int64, order binary.ByteOrder, joliet b
 			return recs, false
 		}
 		name := string(data[8 : 8+n])
-		if joliet {
+		if kind == treeJoliet {
 			name = decodeUCS2(data[8 : 8+n])
 		}
 		recs = append(recs, pathRecord{
@@ -105,7 +103,7 @@ func (r *Reader) readPathTable(lba, size int64, order binary.ByteOrder, joliet b
 // damaged directory and the directory itself did not.
 func (d *dirWalk) recoverSubdirs(lba int64) error {
 	w := d.w
-	recs := w.r.pathTable(w.joliet)
+	recs := w.r.pathTable(w.tree)
 	for i, rec := range recs {
 		if i == 0 || rec.parent < 1 || rec.parent > len(recs) || recs[rec.parent-1].lba != lba || d.subdirs[rec.lba] {
 			continue

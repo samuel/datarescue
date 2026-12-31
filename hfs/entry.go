@@ -15,8 +15,9 @@ func (t OSType) String() string {
 // IsZero reports whether the code is unset.
 func (t OSType) IsZero() bool { return t == OSType{} }
 
-// MacTime is an HFS timestamp: seconds since 1904-01-01 00:00:00 as the clock
-// on the Mac that wrote it read, with no zone recorded anywhere on the volume.
+// MacTime is an HFS timestamp: seconds since 1904-01-01 00:00:00. On HFS
+// it is what the clock on the Mac that wrote it read, with no zone recorded
+// anywhere on the volume. HFS+ records UTC.
 type MacTime uint32
 
 // IsZero reports whether no time was recorded.
@@ -80,7 +81,15 @@ type Entry struct {
 	RsrcExtents ExtentsRecord
 
 	// Directories only.
-	Valence uint16
+	Valence uint32
+
+	// Permissions is the BSD information, which only HFS+ records.
+	Permissions Permissions
+	// IsDirLink marks a hard link to a folder, which has no contents of its own.
+	// The folder is listed where Mac OS keeps it.
+	IsDirLink bool
+	// Err is why the data fork is not the file's contents, and nil when it is.
+	Err error
 }
 
 // HasResourceFork reports whether the entry carries resource-fork data.

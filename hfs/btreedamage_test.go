@@ -23,7 +23,7 @@ func TestALostCatalogHeaderDoesNotLoseTheVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := sound.AllocBlockOffset(sound.MDB.CatalogFileExtentsRecord[0].StartBlock)
+	header := sound.AllocBlockOffset(uint32(sound.MDB.CatalogFileExtentsRecord[0].StartBlock))
 	zeroed := bytes.Clone(data)
 	clear(zeroed[header:][:logicalBlockSize])
 	for name, r := range map[string]io.ReaderAt{
@@ -72,7 +72,7 @@ func overflowVolume() ([]byte, MDB) {
 		binary.BigEndian.PutUint16(node[n-2:], 14)
 	}
 	m := MDB{AllocationBlockSize: n, AllocationBlocks: 5, ExtentsFileSize: 5 * n}
-	m.ExtentsRecord[0] = Extent{BlockCount: 5}
+	m.ExtentsRecord[0] = ShortExtent{BlockCount: 5}
 	return data, m
 }
 

@@ -27,7 +27,7 @@ func TestBlockPastTheVolumeIsNotRead(t *testing.T) {
 	}
 
 	ino := &extfs.Inode{Size: int64(3 * bs)}
-	ino.Block[1] = past
+	ino.Block[1] = uint32(past)
 	r, err := fs.ReadInodeData(ino)
 	if err != nil {
 		t.Fatal(err)

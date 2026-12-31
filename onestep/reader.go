@@ -190,6 +190,10 @@ func (r *Reader) finishTail() {
 	for r.src != nil || r.index < len(r.file.Chunks) {
 		if r.src == nil {
 			c := &r.file.Chunks[r.index]
+			if c.OrigSize < 0 {
+				r.errs = append(r.errs, fmt.Errorf("onestep: the catalog has lost chunks of unknown size past the %d bytes the file records", r.file.Size))
+				return
+			}
 			if c.OrigSize != 0 {
 				past(c, c.OrigSize)
 				return

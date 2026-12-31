@@ -58,7 +58,7 @@ func FuzzParseInode(f *testing.F) {
 	f.Add(dirWithACL, true)
 
 	f.Fuzz(func(t *testing.T, data []byte, largeFile bool) {
-		ino, err := parseInode(data, largeFile)
+		ino, err := parseInode(data, largeFile, false)
 		if err != nil {
 			return
 		}
@@ -103,6 +103,25 @@ func FuzzParseDirData(f *testing.F) {
 	})
 }
 
+// FuzzParseExtentNode checks that a node that parses covers only what it was
+// said to.
+func FuzzParseExtentNode(f *testing.F) {
+	f.Add([]byte{0x0A, 0xF3, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 100, 0, 0, 0}, int64(0), int64(100))
+	f.Fuzz(func(t *testing.T, data []byte, first, end int64) {
+		n, err := parseExtentNode(data, first, end)
+		if err != nil {
+			return
+		}
+		at := first
+		for _, e := range n.entries {
+			if e.first < at || e.first+max(e.count, 1) > end {
+				t.Fatalf("entry %+v is outside [%d, %d)", e, at, end)
+			}
+			at = e.first + max(e.count, 1)
+		}
+	})
+}
+
 func FuzzParseGroupDescriptor(f *testing.F) {
 	f.Add(make([]byte, 32))
 	f.Add(make([]byte, 17))
@@ -118,6 +137,7 @@ func FuzzOpen(f *testing.F) {
 	sound := testext.Build()
 	f.Add(sound)
 	f.Add(sound[:12*testext.BlockSize])
+	f.Add(ext4Fixture(f, "ext4-tiny"))
 	f.Add([]byte{})
 	noPrimary := bytes.Clone(sound)
 	clear(noPrimary[testext.BlockSize:][:testext.BlockSize])

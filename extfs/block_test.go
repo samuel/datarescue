@@ -104,7 +104,7 @@ func testTree(bad ...int64) *InodeReader {
 		ino.Block[i] = uint32(10 + i)
 	}
 	ino.Block[12], ino.Block[13], ino.Block[14] = singleIndir, dblOuter, tplOuter
-	return &InodeReader{fs: fs, ino: ino, buf: make([]byte, tblkSize), cache: map[uint32][]uint32{}}
+	return &InodeReader{fs: fs, ino: ino, buf: make([]byte, tblkSize), cache: map[uint64][]uint32{}}
 }
 
 // Every level boundary, resolved. A wrong multiplier at any level lands one
@@ -114,7 +114,7 @@ func TestResolveBlockLevels(t *testing.T) {
 	tests := []struct {
 		name   string
 		logBlk int64
-		want   uint32
+		want   uint64
 	}{
 		{"first direct", 0, 10},
 		{"last direct", 11, 21},
@@ -149,7 +149,7 @@ func TestResolveBlockSpans(t *testing.T) {
 		name      string
 		bad       int64
 		logBlk    int64
-		wantIndir uint32
+		wantIndir uint64
 		wantFirst int64
 		wantCount int64
 	}{
@@ -223,18 +223,6 @@ func TestResolveBlockSparse(t *testing.T) {
 	sp := r.resolveBlock(tb1)
 	if sp.err != nil || sp.phys != 0 {
 		t.Errorf("sparse single indirect resolved to {phys %d, err %v}; want {0, nil}", sp.phys, sp.err)
-	}
-}
-
-// An inode whose i_block array is not a list of block pointers is refused when
-// the reader is asked for, not on the first read: there is nothing to stream.
-func TestReadInodeDataRefusesExtentAndInline(t *testing.T) {
-	t.Parallel()
-	fs := &FS{blkSize: tblkSize}
-	for _, flag := range []uint32{InodeFlagExtents, InodeFlagInline} {
-		if _, err := fs.ReadInodeData(&Inode{Flags: flag}); err == nil {
-			t.Errorf("ReadInodeData accepted an inode with flag 0x%X", flag)
-		}
 	}
 }
 

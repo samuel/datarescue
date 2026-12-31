@@ -24,7 +24,9 @@ type fakeDriver struct {
 	// damagedAt makes the probe report that the bytes it needed were never
 	// recovered, the case a bool verdict cannot express.
 	damagedAt func(off int64) error
-	files     map[string]*fakeFile
+	// namedMagic marks a volume the driver can name and not read.
+	namedMagic byte
+	files      map[string]*fakeFile
 	// noLookup makes the volume answer ErrNoLookup, the walk-selection path.
 	noLookup bool
 	// walkDiags is what Walk returns, and readDiags what each Open leaves.
@@ -71,6 +73,9 @@ func (d *fakeDriver) Probe(r io.ReadSeeker, off, _ int64) Verdict {
 	}
 	if buf[0] == d.spareMagic && d.spareMagic != 0 {
 		return RecognizedBySpare("spare-" + d.name)
+	}
+	if buf[0] == d.namedMagic && d.namedMagic != 0 {
+		return NotSupported(errors.New("a newer " + d.name + ", which is not supported"))
 	}
 	if buf[0] != d.magic {
 		return Rejected()

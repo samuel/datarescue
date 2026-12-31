@@ -1,4 +1,4 @@
-// Package extdrv reads ext2 and ext3 volumes for the filesystem tool.
+// Package extdrv reads ext2, ext3 and ext4 volumes for the filesystem tool.
 package extdrv
 
 import (
@@ -15,7 +15,7 @@ import (
 	"samuelks.com/datarescue/mbr"
 )
 
-// Driver reads ext2/ext3.
+// Driver reads ext2, ext3 and ext4.
 type Driver struct {
 	unallocated bool
 }
@@ -24,7 +24,7 @@ type Driver struct {
 func New() *Driver { return &Driver{} }
 
 func (*Driver) Name() string    { return "ext" }
-func (*Driver) Summary() string { return "ext2/ext3" }
+func (*Driver) Summary() string { return "ext2/ext3/ext4" }
 
 // Flags registers the one ext-specific flag.
 func (d *Driver) Flags(fs *fstool.FlagSet) {
@@ -46,6 +46,9 @@ func (*Driver) Probe(r io.ReadSeeker, off, _ int64) fstool.Verdict {
 		return fstool.Recognized(fs)
 	case errors.Is(err, extfs.ErrNotExt2):
 		return fstool.Rejected()
+	}
+	if _, ok := errors.AsType[*extfs.UnsupportedError](err); ok {
+		return fstool.NotSupported(err)
 	}
 	return fstool.Unrecovered(err)
 }
@@ -82,7 +85,7 @@ type volume struct {
 // Bytes is the volume's own length, from the superblock rather than from the
 // image, since on a partitioned image the two differ.
 func (v *volume) Bytes() int64 {
-	return int64(v.fs.Superblock().BlocksCount) * int64(v.fs.BlockSize())
+	return int64(v.fs.Superblock().BlocksCount) * int64(v.fs.BlockSize()) //nolint:gosec // extfs bounds the count
 }
 
 func (v *volume) Close() error { return nil }
@@ -153,7 +156,7 @@ func (v *volume) entryFor(path string, ino *extfs.Inode, diags *[]fstool.Diagnos
 		Dir:     ino.IsDir(),
 		Size:    ino.Size,
 		ModTime: ino.MTime,
-		Mode:    modeString(ino),
+		Mode:    fstool.UnixMode(ino.Mode),
 		Key:     key{ino: ino},
 	}
 	switch {
@@ -214,6 +217,7 @@ func (v *volume) Diagnostics() []fstool.Diagnostic {
 
 func (v *volume) Info(w io.Writer) error {
 	sb := v.fs.Superblock()
+	fmt.Fprintf(w, "Format:      %s\n", sb.Format())               //nolint:errcheck // report output
 	fmt.Fprintf(w, "Volume name: %s\n", sb.VolumeName)             //nolint:errcheck // report output
 	fmt.Fprintf(w, "Block size:  %d\n", v.fs.BlockSize())          //nolint:errcheck // report output
 	fmt.Fprintf(w, "Blocks:      %d\n", sb.BlocksCount)            //nolint:errcheck // report output
@@ -242,41 +246,4 @@ func (v *volume) Verify(rep *fstool.Report, _ bool) {
 	}
 	rep.Printf("Inodes:      %d total, %d readable", res.TotalInodes, res.ReadableInodes)
 	rep.Printf("Readable:    %d files", res.ReadableFiles)
-}
-
-// modeString renders an inode's mode as ls does.
-func modeString(ino *extfs.Inode) string {
-	var b strings.Builder
-	switch {
-	case ino.IsDir():
-		b.WriteByte('d')
-	case ino.IsSymlink():
-		b.WriteByte('l')
-	default:
-		b.WriteByte(specialType(ino.Mode))
-	}
-	for i := 8; i >= 0; i-- {
-		if ino.Mode&(1<<i) != 0 {
-			b.WriteByte("rwx"[(8-i)%3])
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	return b.String()
-}
-
-// specialType is the type character of an inode that is neither a directory nor
-// a symlink.
-func specialType(mode uint16) byte {
-	switch mode & extfs.ModeIFMT {
-	case extfs.ModeIFCHR:
-		return 'c'
-	case extfs.ModeIFBLK:
-		return 'b'
-	case extfs.ModeIFIFO:
-		return 'p'
-	case extfs.ModeIFSOCK:
-		return 's'
-	}
-	return '-'
 }

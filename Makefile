@@ -37,7 +37,7 @@ cover:
 FUZZTIME ?= 30s
 .PHONY: fuzz
 fuzz:
-	@for pkg in ./extfs ./fat ./mbr ./apm ./img86f ./ddrescue ./hfs ./iso ./cdrom ./cuebin ./onestep ./qic ./internal/dbf; do \
+	@for pkg in ./extfs ./fat ./mbr ./apm ./img86f ./ddrescue ./hfs ./iso ./udf ./gpt ./cdrom ./cuebin ./onestep ./qic ./internal/dbf; do \
 		for fz in $$($(GO) test $$pkg -list 'Fuzz.*' | grep '^Fuzz'); do \
 			echo "fuzzing $$pkg $$fz"; \
 			$(GO) test $$pkg -run "^$$fz$$" -fuzz "^$$fz$$" -fuzztime=$(FUZZTIME) -fuzzminimizetime=10x || exit 1; \

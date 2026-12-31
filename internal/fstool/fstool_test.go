@@ -519,3 +519,31 @@ func TestDetectRanksASpareHeaderLast(t *testing.T) {
 		t.Errorf("found %s with hint %v; want the driver that found a primary header", drv.Name(), hint)
 	}
 }
+
+// A volume a driver can name is reported as that, ahead of another driver
+// failing to read a structure the volume never had, and with the map.
+func TestDetectNamesAnUnsupportedVolume(t *testing.T) {
+	t.Parallel()
+	named := ext()
+	named.namedMagic = 0xE4
+	lost := fat()
+	lost.damagedAt = func(int64) error { return errors.New("sector never recovered") }
+	path := imageWith(t, map[int64]byte{0: 0xE4, 512: 0xE4})
+	for _, tc := range []struct {
+		cf   *CommonFlags
+		want string
+	}{
+		{&CommonFlags{Offset: -1}, path + ": a newer ext, which is not supported"},
+		{&CommonFlags{Offset: -1, FS: "ext"}, path + ": a newer ext, which is not supported"},
+		{&CommonFlags{Offset: 512}, path + ": at byte 512: a newer ext, which is not supported"},
+	} {
+		_, _, _, err := Detect(path, tc.cf, []Driver{lost, named})
+		var nf *diskimage.NotFoundError
+		if err == nil || err.Error() != tc.want || !errors.As(err, &nf) {
+			t.Errorf("%+v: %v; want %q over a *NotFoundError", tc.cf, err, tc.want)
+		}
+		if subcmd.ExitFor(err) != subcmd.ExitFailure {
+			t.Errorf("exit = %d; want ExitFailure", subcmd.ExitFor(err))
+		}
+	}
+}

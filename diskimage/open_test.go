@@ -8,12 +8,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"samuelks.com/datarescue/apm"
 	"samuelks.com/datarescue/ddrescue"
+	"samuelks.com/datarescue/gpt"
 	"samuelks.com/datarescue/internal/testapm"
+	"samuelks.com/datarescue/internal/testgpt"
 	"samuelks.com/datarescue/mbr"
 )
 
@@ -138,8 +141,22 @@ func TestOpenGPTYieldsNothing(t *testing.T) {
 	// A GPT disk has no MBR partitions to try, so detection must report that
 	// rather than parsing the protective entry as one huge partition.
 	_, err := Open(path, Options{Offset: -1, Accept: acceptAt(-1)})
-	if !errors.Is(err, ErrNotFound) {
-		t.Errorf("Open on a GPT disk = %v; want ErrNotFound", err)
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "GUID partition table") {
+		t.Errorf("Open on a GPT disk = %v; want ErrNotFound naming the table", err)
+	}
+}
+
+// The MBR can be lost while either copy of the header is not.
+func TestGPTIsNamedWithoutItsMBR(t *testing.T) {
+	t.Parallel()
+	const size = 1 << 20
+	for _, off := range []int{512, 4096, size - 512, size - 4096} { // for sectors of 512 and 4096 bytes
+		img := make([]byte, size)
+		copy(img[off:], "EFI PART")
+		_, err := OpenReaderAt(bytes.NewReader(img), size, Options{Offset: -1, Accept: acceptAt(-1)})
+		if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "GUID partition table") {
+			t.Errorf("header at %d: %v; want ErrNotFound naming the table", off, err)
+		}
 	}
 }
 
@@ -600,5 +617,95 @@ func TestCompressedImage(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "gzip-compressed") {
 		t.Errorf("error %q does not say the image is gzip-compressed", err)
+	}
+}
+
+// hybridDisk has an Apple partition map with one partition and an MBR with
+// another.
+func hybridDisk(t *testing.T) (path string, apple, dos int64) {
+	t.Helper()
+	img, placed := testapm.Build(testapm.Options{},
+		testapm.Partition{Name: "mac", Type: "Apple_HFS", Data: make([]byte, 64<<10)},
+		testapm.Partition{Name: "dos", Type: "Apple_Free", Data: make([]byte, 64<<10)})
+	dos = placed[len(placed)-1].Offset
+	e := img[446:]
+	e[4] = 0x06
+	binary.LittleEndian.PutUint32(e[8:], uint32(dos/512))
+	binary.LittleEndian.PutUint32(e[12:], 128)
+	img[510], img[511] = 0x55, 0xAA
+	path = filepath.Join(t.TempDir(), "hybrid.img")
+	if err := os.WriteFile(path, img, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, placed[len(placed)-2].Offset, dos
+}
+
+func TestMBRIsTriedAfterAnAppleMapWithNothingUsable(t *testing.T) {
+	t.Parallel()
+	path, _, dos := hybridDisk(t)
+	im, err := Open(path, Options{Offset: -1, Accept: acceptAt(dos)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer im.Close() //nolint:errcheck // test cleanup
+	if im.Offset != dos || im.Partition != 1 {
+		t.Errorf("found offset %d in partition %d; want %d in 1", im.Offset, im.Partition, dos)
+	}
+
+	_, err = Open(path, Options{Offset: -1, Accept: acceptAt(-1)})
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "Apple partition map") {
+		t.Errorf("with nothing in either: %v", err)
+	}
+}
+
+func TestSurveyVisitsEveryPlace(t *testing.T) {
+	t.Parallel()
+	path, apple, dos := hybridDisk(t)
+	var got []int64
+	if err := Survey(path, Options{}, func(im *Image) { got = append(got, im.Offset) }); err != nil {
+		t.Fatal(err)
+	}
+	if want := []int64{0, apple, dos}; !slices.Equal(got, want) {
+		t.Errorf("places = %v; want %v", got, want)
+	}
+}
+
+func TestOpenGPT(t *testing.T) {
+	t.Parallel()
+	const linux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+	img, offsets := testgpt.Build(512,
+		testgpt.Partition{Name: "boot", Type: gpt.EFISystem, Data: make([]byte, 4096)},
+		testgpt.Partition{Name: "root", Type: linux, Data: make([]byte, 8192)})
+	open := func(img []byte, opts Options) (*Image, error) {
+		return OpenReaderAt(bytes.NewReader(img), int64(len(img)), opts)
+	}
+	notAtStart := func(_ io.ReadSeeker, off, _ int64) Match {
+		if off == 0 {
+			return NoMatch
+		}
+		return FullMatch
+	}
+
+	im, err := open(img, Options{Offset: -1, Accept: notAtStart})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if im.Offset != offsets[1] || im.Size != offsets[1]+8192 || im.Partition != 2 || len(im.Issues) != 0 {
+		t.Errorf("found %+v; want the Linux partition before the EFI one", im)
+	}
+	if im, err = open(img, Options{Offset: -1, Accept: acceptAt(offsets[0])}); err != nil || im.Partition != 1 {
+		t.Errorf("the EFI partition: %+v, %v", im, err)
+	}
+	if im, err = open(img, Options{Offset: -1, Partition: 1}); err != nil || im.Offset != offsets[0] {
+		t.Errorf("partition 1: %+v, %v", im, err)
+	}
+	if _, err = open(img, Options{Offset: -1, Partition: 3}); !errors.Is(err, ErrNoSuchPartition) {
+		t.Errorf("partition 3: %v", err)
+	}
+
+	clear(img[:34*512])
+	im, err = open(img, Options{Offset: -1, Accept: notAtStart})
+	if err != nil || im.Offset != offsets[1] || len(im.Issues) == 0 || !im.Issues[0].Damage {
+		t.Errorf("with the first copy lost: %+v, %v", im, err)
 	}
 }

@@ -19,7 +19,7 @@ import (
 
 // Bytes returns the decompressed contents of the gzipped fixture at path.
 // A path without a ".gz" suffix is read verbatim.
-func Bytes(t *testing.T, path string) []byte {
+func Bytes(t testing.TB, path string) []byte {
 	t.Helper()
 	f, err := os.Open(path) //nolint:gosec // the path is a test constant
 	if err != nil {
@@ -47,14 +47,14 @@ func Bytes(t *testing.T, path string) []byte {
 }
 
 // Reader returns a reader over the decompressed fixture.
-func Reader(t *testing.T, path string) *bytes.Reader {
+func Reader(t testing.TB, path string) *bytes.Reader {
 	t.Helper()
 	return bytes.NewReader(Bytes(t, path))
 }
 
 // File writes the decompressed fixture to a temporary file and returns its
 // path, for APIs that take a filename rather than a reader.
-func File(t *testing.T, path string) string {
+func File(t testing.TB, path string) string {
 	t.Helper()
 	data := Bytes(t, path)
 	name := strings.TrimSuffix(filepath.Base(path), ".gz")

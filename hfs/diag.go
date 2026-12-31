@@ -1,9 +1,6 @@
 package hfs
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
 // DiagnosticKind groups near-identical findings so a report can cap them: one
 // bad region of the medium produces one finding per file it affects, and
@@ -37,6 +34,9 @@ const (
 	DiagForkSizeAbsurd DiagnosticKind = "fork_size_absurd"
 	// DiagCatalog reports damage found walking the catalog.
 	DiagCatalog DiagnosticKind = "catalog"
+	// DiagUncleanUnmount reports a volume that was in use when it was last
+	// written.
+	DiagUncleanUnmount DiagnosticKind = "unclean_unmount"
 )
 
 // Diagnostic is something the volume noticed. Problems are returned as data
@@ -52,7 +52,10 @@ type Diagnostic struct {
 
 // Damage reports whether it is a problem with the medium. A volume with no
 // fragmented file needs no extents overflow file, so the lack of one is not.
-func (d Diagnostic) Damage() bool { return d.Kind != DiagNoExtentsOverflow }
+// Nor is a volume that was not unmounted.
+func (d Diagnostic) Damage() bool {
+	return d.Kind != DiagNoExtentsOverflow && d.Kind != DiagUncleanUnmount
+}
 
 func (d Diagnostic) String() string { return d.Message }
 
@@ -74,41 +77,11 @@ func (v *Volume) Diagnostics() []Diagnostic {
 // around an embedded HFS+ one.
 const EmbeddedSignature uint16 = 0x482B // 'H+'
 
-// ErrEmbeddedHFSPlus reports an HFS wrapper around an HFS+ volume.
-var ErrEmbeddedHFSPlus = errors.New("hfs: this is an HFS wrapper around an HFS+ volume, which this package does not read")
-
-// EmbeddedHFSPlusError says where the embedded volume is, in bytes from the
-// front of the reader the wrapper was opened over, so an operator — or a later
-// HFS+ reader — can go straight to it.
-type EmbeddedHFSPlusError struct {
-	Offset, Size int64
-}
-
-func (e *EmbeddedHFSPlusError) Error() string {
-	return fmt.Sprintf("%s; the embedded volume is %d bytes at byte %d", ErrEmbeddedHFSPlus, e.Size, e.Offset)
-}
-
-// Is reports a match against ErrEmbeddedHFSPlus, so a caller can test for the
-// condition without reaching for the type.
-func (e *EmbeddedHFSPlusError) Is(target error) bool { return target == ErrEmbeddedHFSPlus }
-
 // embedded is where an embedded HFS+ volume lives inside this wrapper. The
 // extent descriptor is packed into a uint32: the start block in the high half
 // and the block count in the low, both in the wrapper's allocation blocks.
 func (v *Volume) embedded() (offset, size int64) {
-	start := uint16(v.MDB.EmbeddedVolumeExtentDescriptor >> 16)
+	start := v.MDB.EmbeddedVolumeExtentDescriptor >> 16
 	count := int64(v.MDB.EmbeddedVolumeExtentDescriptor & 0xFFFF)
 	return v.AllocBlockOffset(start), count * v.blockBytes()
-}
-
-// Embedded returns where an embedded HFS+ volume lives inside this wrapper, for
-// a caller that deliberately wants the wrapper rather than the volume. Open
-// refuses such a disk, so this is reachable only through a caller that went
-// looking.
-func (v *Volume) Embedded() (offset, size int64, ok bool) {
-	if v.MDB.EmbeddedVolumeSignature != EmbeddedSignature {
-		return 0, 0, false
-	}
-	off, n := v.embedded()
-	return off, n, true
 }

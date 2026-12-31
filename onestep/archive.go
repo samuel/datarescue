@@ -707,8 +707,13 @@ func (a *Archive) attachChunks() {
 		}
 		var total int64
 		var unplaced int
+		var unknown bool // a lost chunk's size could not be worked out
 		for _, c := range chunks {
-			total += c.OrigSize
+			if c.OrigSize < 0 {
+				unknown = true
+			} else {
+				total += c.OrigSize
+			}
 			if c.Missing {
 				continue
 			}
@@ -719,7 +724,7 @@ func (a *Archive) attachChunks() {
 				a.diags.add(DiagUnknownCompression, "%s: chunk %d uses unknown compression level %d", f.Path, c.Serial, c.Level)
 			}
 		}
-		if total != f.Size {
+		if total != f.Size && !unknown {
 			a.diags.add(DiagChunkCountMismatch, "%s: chunks hold %d bytes, the catalog says %d", f.Path, total, f.Size)
 		}
 		if unplaced > 0 {

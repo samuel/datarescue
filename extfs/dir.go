@@ -1,6 +1,7 @@
 package extfs
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -50,10 +51,13 @@ func (fs *FS) ReadDir(dirIno *Inode, includeDeleted bool) ([]*DirEntry, error) {
 		return nil, err
 	}
 	hasFiletype := fs.sb.FeatureIncompat&FeatureIncompatFiletype != 0
+	if dirIno.Flags&InodeFlagInline != 0 {
+		return fs.readInlineDir(dirIno, hasFiletype, includeDeleted)
+	}
 	bs := int64(fs.blkSize)
 	size := dirIno.Size
 	var lost DirReadError
-	most, holder := int64(fs.sb.BlocksCount)*bs, "volume"
+	most, holder := int64(fs.sb.BlocksCount)*bs, "volume" //nolint:gosec // parseSuperblock bounds the count
 	if held := fs.size - fs.off; fs.size > 0 && held < most {
 		most, holder = held, "image"
 	}
@@ -85,7 +89,7 @@ func (fs *FS) ReadDir(dirIno *Inode, includeDeleted bool) ([]*DirEntry, error) {
 			lost.add(want, errDirHole)
 			continue
 		}
-		if err := fs.checkBlock(int64(sp.phys)); err != nil {
+		if err := fs.checkBlock(sp.phys); err != nil {
 			lost.add(want, &BlockReadError{BlockNum: sp.phys, Lost: 1, Err: err})
 			continue
 		}
@@ -98,18 +102,41 @@ func (fs *FS) ReadDir(dirIno *Inode, includeDeleted bool) ([]*DirEntry, error) {
 			lost.add(want-int64(n), &BlockReadError{BlockNum: sp.phys, Lost: 1, Err: err})
 			continue
 		}
-		if !sound {
+		if !sound || !fs.dirBlockOK(dirIno, buf[:want]) {
 			badBlocks = append(badBlocks, off)
 		}
 	}
+	return entries, dirErrors(&lost, badBlocks)
+}
+
+// dirTailSize is the size of the unused entry at the end of a directory block
+// that holds the block's sum.
+const dirTailSize = 12
+
+// dirBlockOK checks a directory block against its sum, when it has one. A block
+// of the hash index has none here, and holds no names.
+func (fs *FS) dirBlockOK(dir *Inode, blk []byte) bool {
+	if !fs.sb.hasChecksums() || len(blk) != fs.blkSize {
+		return true
+	}
+	tail := blk[len(blk)-dirTailSize:]
+	if !bytes.Equal(tail[:8], []byte{0, 0, 0, 0, dirTailSize, 0, 0, 0xDE}) {
+		return true
+	}
+	sum := crc32c(fs.sb.inodeSeed(dir.Number, dir.Generation), blk[:len(blk)-dirTailSize])
+	return sum == binary.LittleEndian.Uint32(tail[8:])
+}
+
+// dirErrors joins what went wrong with a directory, or returns nil.
+func dirErrors(lost *DirReadError, badBlocks []int64) error {
 	var errs []error
 	if lost.Err != nil {
-		errs = append(errs, &lost)
+		errs = append(errs, lost)
 	}
 	if len(badBlocks) > 0 {
 		errs = append(errs, &DirParseError{BadBlocks: badBlocks})
 	}
-	return entries, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 // errDirHole reports a directory block with no address. Unlike a file, a
@@ -141,17 +168,18 @@ func (e *DirReadError) Error() string {
 
 func (e *DirReadError) Unwrap() error { return e.Err }
 
-// DirParseError reports directory blocks whose entry chain was malformed. The
+// DirParseError reports directory blocks whose entry chain was malformed or
+// whose checksum did not match. The
 // entries recovered from the intact blocks are returned alongside it, so a
 // caller can tell a complete directory from a partially recovered one.
 type DirParseError struct {
 	// BadBlocks holds the byte offset within the directory data of each block
-	// whose entry chain did not parse.
+	// that is damaged.
 	BadBlocks []int64
 }
 
 func (e *DirParseError) Error() string {
-	return fmt.Sprintf("extfs: %d directory block(s) with a malformed entry chain, the first at offset %d",
+	return fmt.Sprintf("extfs: %d damaged directory block(s), the first at offset %d",
 		len(e.BadBlocks), e.BadBlocks[0])
 }
 
@@ -165,6 +193,9 @@ func parseDirBlock(data []byte, hasFiletype, includeDeleted bool) ([]*DirEntry, 
 	for off+dirEntryHeaderSize <= len(data) {
 		inode := binary.LittleEndian.Uint32(data[off : off+4])
 		recLen := int(binary.LittleEndian.Uint16(data[off+4 : off+6]))
+		if len(data) == 1<<16 && (recLen == 0 || recLen == 1<<16-1) {
+			recLen = 1 << 16 // more than the field can hold
+		}
 		nameLen := int(data[off+6])
 		var ft FileType
 		if hasFiletype {
@@ -274,6 +305,12 @@ func (w *walker) walk(path string, dirIno *Inode) error {
 				Path: entryPath,
 				Err: fmt.Errorf("extfs: the directory says this is a file of type %d and inode %d says %d, so one of them is damaged",
 					e.FileType, e.Inode, t),
+			})
+		}
+		if ino.BadChecksum {
+			w.issues = append(w.issues, WalkIssue{
+				Path: entryPath,
+				Err:  fmt.Errorf("extfs: inode %d does not match its checksum, so what it says about the file can be wrong", e.Inode),
 			})
 		}
 		if err := w.fn(entryPath, e, ino); err != nil {

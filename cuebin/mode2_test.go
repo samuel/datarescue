@@ -113,7 +113,7 @@ func TestFilesystemInMode2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsr := CheckFilesystem(src, tracks, vr)
+	fsr := checkFilesystem(t, src, tracks, vr)
 	if fsr.Type != FSISO9660 || len(fsr.Files) != 3 || fsr.AffectedFiles != 1 {
 		t.Fatalf("type %s, %d files, %d affected; want ISO 9660, 3 and 1", fsr.Type, len(fsr.Files), fsr.AffectedFiles)
 	}

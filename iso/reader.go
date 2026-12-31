@@ -118,36 +118,20 @@ type Reader struct {
 	ra   io.ReaderAt
 	geom Geometry
 
-	// FromJoliet is set when the primary volume descriptor is lost and the
-	// Joliet one is used in its place.
-	FromJoliet bool
+	// PrimaryLost is set when the primary volume descriptor is lost and the
+	// Joliet or the enhanced one is used in its place.
+	PrimaryLost bool
 
 	// Plain ISO 9660 PVD fields
 	volume       VolumeInfo
 	totalSectors int64
-	rootLBA      int64
-	rootSize     int64
-	rootTime     time.Time
 
-	// Joliet SVD fields (zero if absent)
-	joliet         VolumeInfo // identifiers only
-	jolietRootLBA  int64
-	jolietRootSize int64
-	jolietRootTime time.Time
-
-	// Rock Ridge as each tree's root records it, settled at open
-	rr       treeRR // the primary tree
-	jolietRR treeRR // the Joliet tree
-
-	// jolietLost is set when the Joliet root would not read and the primary one
-	// did.
-	jolietLost bool
-	names      NameSource
-
-	// The path tables of each tree, and what they held once read.
-	pathTables, jolietPathTables pathTableLocation
-	pathOnce                     [2]sync.Once
-	pathRecords                  [2][]pathRecord
+	joliet VolumeInfo // the Joliet descriptor's identifiers
+	trees  [treeCount]tree
+	names  NameSource
+	// sharedEnhanced is set when the enhanced descriptor points at the primary
+	// tree, whose names then follow its rules.
+	sharedEnhanced bool
 
 	// issues records damage found while opening the volume. Without it, a
 	// supplementary descriptor that could not be read would silently lose
@@ -157,6 +141,43 @@ type Reader struct {
 	// mu guards walkIssues, the damage the most recently finished Walk found.
 	mu         sync.Mutex
 	walkIssues []string
+}
+
+// treeKind is one of the directory trees a disc can have. Each holds every file,
+// under the names its own volume descriptor allows.
+type treeKind int
+
+const (
+	treePrimary treeKind = iota
+	treeJoliet
+	// treeEnhanced belongs to the enhanced volume descriptor of ISO 9660:1999,
+	// whose names can be 207 characters of any kind. Most writers point it at
+	// the primary tree, and it is then not a tree of its own.
+	treeEnhanced
+	treeCount
+)
+
+func (k treeKind) String() string {
+	switch k {
+	case treeJoliet:
+		return "Joliet"
+	case treeEnhanced:
+		return "enhanced"
+	case treePrimary, treeCount:
+	}
+	return "primary"
+}
+
+type tree struct {
+	lba, size int64 // of the root directory; lba is 0 when there is no such tree
+	time      time.Time
+	rr        treeRR // Rock Ridge as the root records it, settled at open
+	// lost is set when the root would not read and the primary one did.
+	lost bool
+
+	pathTables  pathTableLocation
+	pathOnce    sync.Once
+	pathRecords []pathRecord
 }
 
 // maxVolumeDescriptors bounds the descriptor scan. The set terminator normally
@@ -186,7 +207,7 @@ var ErrPVDUnrecovered = errors.New("iso: the primary volume descriptor was never
 // ra and closes it; the Reader owns nothing.
 //
 // When there is no primary volume descriptor at any sector size, the volume is
-// opened from its Joliet descriptor. FromJoliet reports that.
+// opened from its Joliet or enhanced descriptor. PrimaryLost reports that.
 func OpenReader(ra io.ReaderAt) (*Reader, error) {
 	return open(ra, geometries)
 }
@@ -228,41 +249,56 @@ func open(ra io.ReaderAt, geoms []Geometry) (*Reader, error) {
 	}
 	for _, g := range geoms {
 		r := &Reader{ra: ra, geom: g}
-		vd := r.findJoliet()
+		vd, kind := r.findSupplementary()
 		if vd == nil {
 			continue
 		}
 		if err := r.checkBlockSize(vd); err != nil {
 			return nil, err
 		}
-		r.FromJoliet = true
-		r.issues = append(r.issues, "the primary volume descriptor is lost; reading the disc from its Joliet descriptor")
+		r.PrimaryLost = true
+		r.issues = append(r.issues, fmt.Sprintf("the primary volume descriptor is lost; reading the disc from its %s descriptor", kind))
 		r.volumeDates(vd)
 		r.totalSectors = int64(binary.LittleEndian.Uint32(vd[80:84]))
-		r.setJoliet(vd)
+		if kind == treeJoliet {
+			r.joliet = identifiers(vd, true)
+		} else {
+			r.volume.setIdentifiers(identifiers(vd, false))
+		}
+		r.setTree(kind, vd)
 		r.detectRockRidge()
 		return r, nil
 	}
 	return nil, result
 }
 
-// findJoliet returns the Joliet descriptor of a volume whose primary one is
-// lost, or nil. Descriptors that will not read are stepped over, and the first
-// sector that reads as something else ends the search.
-func (r *Reader) findJoliet() []byte {
+// findSupplementary returns the Joliet descriptor of a volume whose primary one
+// is lost, or else its enhanced one, or nil. Descriptors that will not read are
+// stepped over, and the first sector that reads as something else ends the
+// search.
+func (r *Reader) findSupplementary() (found []byte, kind treeKind) {
 	for lba := int64(17); lba < 17+maxVolumeDescriptors; lba++ {
 		vd, err := r.ReadSector(lba)
 		if errors.Is(err, ddrescue.ErrNotRecovered) {
 			continue
 		}
 		if err != nil || len(vd) < UserDataSize || string(vd[1:6]) != "CD001" || vd[0] == 0xFF {
-			return nil
+			break
 		}
 		if isJoliet(vd) {
-			return vd
+			return vd, treeJoliet
+		}
+		if isEnhanced(vd) && found == nil {
+			found, kind = vd, treeEnhanced
 		}
 	}
-	return nil
+	return found, kind
+}
+
+// isEnhanced reports whether a volume descriptor is an ISO 9660:1999 enhanced
+// one, which is a supplementary one of version 2.
+func isEnhanced(vd []byte) bool {
+	return vd[0] == 0x02 && string(vd[1:6]) == "CD001" && vd[6] == 2
 }
 
 // isJoliet reports whether a volume descriptor is a supplementary one with a
@@ -275,14 +311,14 @@ func isJoliet(vd []byte) bool {
 	return strings.Contains(esc, "%/@") || strings.Contains(esc, "%/C") || strings.Contains(esc, "%/E")
 }
 
-// setJoliet takes the Joliet tree from its volume descriptor.
-func (r *Reader) setJoliet(vd []byte) {
-	r.joliet = identifiers(vd, true)
+// setTree takes a directory tree from its volume descriptor.
+func (r *Reader) setTree(kind treeKind, vd []byte) {
 	root := vd[156:190]
-	r.jolietRootLBA = extentLBA(root)
-	r.jolietRootSize = int64(binary.LittleEndian.Uint32(root[10:14]))
-	r.jolietRootTime = r.rootRecordTime(root, "Joliet")
-	r.jolietPathTables = parsePathTableLocation(vd)
+	t := &r.trees[kind]
+	t.lba = extentLBA(root)
+	t.size = int64(binary.LittleEndian.Uint32(root[10:14]))
+	t.time = r.rootRecordTime(root, kind.String())
+	t.pathTables = parsePathTableLocation(vd)
 }
 
 func isPVD(sec []byte) bool {
@@ -319,6 +355,11 @@ func identifiers(vd []byte, joliet bool) VolumeInfo {
 		DataPreparer: text(vd[vdDataPreparer:vdApplication]),
 		Application:  text(vd[vdApplication:vdIdentEnd]),
 	}
+}
+
+// setIdentifiers replaces the text fields and leaves the dates.
+func (v *VolumeInfo) setIdentifiers(from VolumeInfo) {
+	v.Label, v.Publisher, v.DataPreparer, v.Application = from.Label, from.Publisher, from.DataPreparer, from.Application
 }
 
 // volumeDates reads the PVD's four dates, recording a damaged one as an issue.
@@ -373,7 +414,7 @@ func extentLBA(rec []byte) int64 {
 	return int64(binary.LittleEndian.Uint32(rec[2:6])) + int64(rec[1])
 }
 
-// init parses the PVD and scans the supplementary VDs for Joliet.
+// init parses the PVD and scans the supplementary VDs for other trees.
 func (r *Reader) init(pvd []byte) error {
 	r.volume = identifiers(pvd, false)
 	if err := r.checkBlockSize(pvd); err != nil {
@@ -381,11 +422,7 @@ func (r *Reader) init(pvd []byte) error {
 	}
 	r.volumeDates(pvd)
 	r.totalSectors = int64(binary.LittleEndian.Uint32(pvd[80:84]))
-	rootRec := pvd[156:190]
-	r.rootLBA = extentLBA(rootRec)
-	r.rootSize = int64(binary.LittleEndian.Uint32(rootRec[10:14]))
-	r.rootTime = r.rootRecordTime(rootRec, "primary")
-	r.pathTables = parsePathTableLocation(pvd)
+	r.setTree(treePrimary, pvd)
 
 	// Scan VDs at LBA 17, 18, … until the Set Terminator (type 0xFF), bounded so
 	// a missing terminator cannot run to the end of the image.
@@ -410,10 +447,17 @@ func (r *Reader) init(pvd []byte) error {
 		if vd[0] == 0xFF { // Set Terminator
 			break
 		}
-		if isJoliet(vd) {
-			r.setJoliet(vd)
-		} else if len(lost) > 0 && string(vd[1:6]) != "CD001" {
+		if len(lost) > 0 && string(vd[1:6]) != "CD001" {
 			break // the terminator was among the lost ones
+		}
+		switch {
+		case isJoliet(vd):
+			r.joliet = identifiers(vd, true)
+			r.setTree(treeJoliet, vd)
+		case isEnhanced(vd) && extentLBA(vd[156:190]) == r.trees[treePrimary].lba:
+			r.sharedEnhanced = true
+		case isEnhanced(vd):
+			r.setTree(treeEnhanced, vd)
 		}
 	}
 	if len(lost) > 0 {
@@ -438,13 +482,10 @@ func (r *Reader) rootRecordTime(rec []byte, which string) time.Time {
 	return t
 }
 
-// Root returns the entry for the root directory of the tree Walk reads: the
-// Joliet tree when there is one and no Rock Ridge, else the primary one.
+// Root returns the entry for the root directory of the tree Walk reads.
 func (r *Reader) Root() DirEntry {
-	e := DirEntry{Path: "/", IsDir: true, StartLBA: r.rootLBA, Size: r.rootSize, ModTime: r.rootTime}
-	if r.UsesJoliet() {
-		e.StartLBA, e.Size, e.ModTime = r.jolietRootLBA, r.jolietRootSize, r.jolietRootTime
-	}
+	t := &r.trees[r.walked()]
+	e := DirEntry{Path: "/", IsDir: true, StartLBA: t.lba, Size: t.size, ModTime: t.time}
 	e.Mode = entryMode(e)
 	return e
 }
@@ -464,34 +505,29 @@ type treeRR struct {
 // are settled before any walk and the walk never changes state another
 // goroutine reads.
 func (r *Reader) detectRockRidge() {
-	if !r.FromJoliet {
-		var err error
-		r.rr, err = r.probeTree(r.rootLBA)
-		if err != nil {
+	var primaryErr error
+	if !r.PrimaryLost {
+		p := &r.trees[treePrimary]
+		p.rr, primaryErr = r.probeTree(p.lba)
+		if primaryErr != nil {
 			// Without this the names would silently fall back to 8.3 with no
 			// explanation.
 			r.issues = append(r.issues, fmt.Sprintf(
-				"the root directory sector could not be read, so Rock Ridge names are unavailable: %s", err))
+				"the root directory sector could not be read, so Rock Ridge names are unavailable: %s", primaryErr))
 		}
 	}
-	if !r.HasJoliet() {
-		return
+	for _, kind := range []treeKind{treeJoliet, treeEnhanced} {
+		t := &r.trees[kind]
+		if t.lba == 0 {
+			continue
+		}
+		var err error
+		if t.rr, err = r.probeTree(t.lba); err != nil && !r.PrimaryLost && primaryErr == nil {
+			t.lost = true
+			r.issues = append(r.issues, fmt.Sprintf(
+				"the %s root directory could not be read, so the names are from another tree: %s", kind, err))
+		}
 	}
-	var err error
-	if r.jolietRR, err = r.probeTree(r.jolietRootLBA); err != nil && r.rootReadable() {
-		r.jolietLost = true
-		r.issues = append(r.issues, fmt.Sprintf(
-			"the Joliet root directory could not be read, so the names are from the primary tree: %s", err))
-	}
-}
-
-// rootReadable reports whether the primary tree can stand in for the Joliet one.
-func (r *Reader) rootReadable() bool {
-	if r.FromJoliet {
-		return false
-	}
-	_, err := r.ReadSector(r.rootLBA)
-	return err == nil
 }
 
 // probeTree reads one tree's root sector for Rock Ridge.
@@ -575,25 +611,42 @@ func (r *Reader) SectorSize() int { return r.geom.SectorSize }
 func (r *Reader) Geometry() Geometry { return r.geom }
 
 // HasJoliet reports whether the image has a Joliet SVD.
-func (r *Reader) HasJoliet() bool { return r.jolietRootLBA != 0 }
+func (r *Reader) HasJoliet() bool { return r.trees[treeJoliet].lba != 0 }
+
+// HasEnhanced reports whether the image has a directory tree of its own for an
+// ISO 9660:1999 enhanced volume descriptor.
+func (r *Reader) HasEnhanced() bool { return r.trees[treeEnhanced].lba != 0 }
 
 // HasRockRidge reports whether Walk applies Rock Ridge entries: whether the
 // root of the tree it reads carries the SP entry.
 func (r *Reader) HasRockRidge() bool { return r.walkedRR().present }
 
-// UsesJoliet reports whether Walk reads the Joliet tree. It does when there is
-// one and the primary tree's Rock Ridge does not supply names: Rock Ridge
-// enriches the primary tree, while Joliet is a separate tree whose names are
-// better than 8.3 ones.
-func (r *Reader) UsesJoliet() bool {
+// UsesJoliet reports whether Walk reads the Joliet tree.
+func (r *Reader) UsesJoliet() bool { return r.walked() == treeJoliet }
+
+// walked is the tree Walk reads. Unless one was asked for, that is the primary
+// one when its Rock Ridge supplies names, since Rock Ridge enriches that tree
+// while the others are separate; then Joliet, then the enhanced one, whose names
+// are both better than 8.3 ones.
+func (r *Reader) walked() treeKind {
 	switch r.names {
 	case NamesJoliet:
-		return true
+		return treeJoliet
+	case NamesEnhanced:
+		return treeEnhanced
 	case NamesRockRidge, NamesISO:
-		return false
+		return treePrimary
 	case NamesAuto:
 	}
-	return r.HasJoliet() && !r.jolietLost && (!r.rr.present || !r.rr.names)
+	if rr := r.trees[treePrimary].rr; rr.present && rr.names {
+		return treePrimary
+	}
+	for _, kind := range []treeKind{treeJoliet, treeEnhanced} {
+		if t := &r.trees[kind]; t.lba != 0 && !t.lost {
+			return kind
+		}
+	}
+	return treePrimary
 }
 
 // NameSource chooses which of a disc's trees and names a Reader returns.
@@ -604,7 +657,8 @@ const (
 	NamesAuto      NameSource = ""
 	NamesJoliet    NameSource = "joliet"
 	NamesRockRidge NameSource = "rockridge"
-	NamesISO       NameSource = "iso" // the 8.3 names, with no Rock Ridge applied
+	NamesEnhanced  NameSource = "enhanced" // ISO 9660:1999
+	NamesISO       NameSource = "iso"      // the 8.3 names, with no Rock Ridge applied
 )
 
 // UseNames overrides the choice of names. It fails when the disc does not have
@@ -616,41 +670,44 @@ func (r *Reader) UseNames(n NameSource) error {
 		if !r.HasJoliet() {
 			return errors.New("iso: the disc has no Joliet names")
 		}
-	case NamesRockRidge, NamesISO:
-		if r.FromJoliet {
-			return errors.New("iso: the primary volume descriptor is lost, so only Joliet names are available")
+	case NamesEnhanced:
+		if !r.HasEnhanced() {
+			return errors.New("iso: the disc has no enhanced names of their own")
 		}
-		if n == NamesRockRidge && !r.rr.present {
+	case NamesRockRidge, NamesISO:
+		if r.PrimaryLost {
+			return errors.New("iso: the primary volume descriptor is lost, and with it the names it leads to")
+		}
+		if n == NamesRockRidge && !r.trees[treePrimary].rr.present {
 			return errors.New("iso: the disc has no Rock Ridge names")
 		}
 	default:
-		return fmt.Errorf("iso: unknown names %q; want joliet, rockridge or iso", n)
+		return fmt.Errorf("iso: unknown names %q; want joliet, rockridge, enhanced or iso", n)
 	}
 	r.names = n
 	return nil
 }
 
 // Names reports where the names Walk returns come from: "Rock Ridge",
-// "Joliet" or "ISO 9660".
+// "Joliet", "ISO 9660:1999" or "ISO 9660".
 func (r *Reader) Names() string {
 	switch t := r.walkedRR(); {
 	case t.present && t.names:
 		return "Rock Ridge"
-	case r.UsesJoliet():
+	case r.walked() == treeJoliet:
 		return "Joliet"
+	case r.walked() == treeEnhanced:
+		return "ISO 9660:1999"
 	}
 	return "ISO 9660"
 }
 
 // walkedRR is the Rock Ridge state of the tree Walk reads.
 func (r *Reader) walkedRR() treeRR {
-	if r.UsesJoliet() {
-		return r.jolietRR
-	}
 	if r.names == NamesISO {
 		return treeRR{}
 	}
-	return r.rr
+	return r.trees[r.walked()].rr
 }
 
 // ReadSector reads the 2048-byte user-data payload from lba.

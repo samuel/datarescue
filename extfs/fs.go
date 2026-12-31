@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
 	"samuelks.com/datarescue/ddrescue"
@@ -46,7 +47,7 @@ func (fs *FS) diag(format string, args ...any) {
 	fs.diags = append(fs.diags, Diagnostic{Text: fmt.Sprintf(format, args...), Damage: true})
 }
 
-// Open parses the ext2/ext3 filesystem at byte offset off within r; off is the
+// Open parses the ext2, ext3 or ext4 filesystem at byte offset off within r; off is the
 // partition start, 0 for a raw image. If the primary superblock is unreadable,
 // the group-1 backups are tried. Open fails on an incompatible feature flag it
 // does not implement; journal flags are accepted, since journal replay is
@@ -60,6 +61,14 @@ func Open(r io.ReadSeeker, off int64) (*FS, error) {
 	}
 
 	sb, primaryErr := fs.readSuperblockAt(superblockOffset)
+	if primaryErr == nil && sb.badChecksum {
+		// A backup that is sound is the better one, and this one is still better
+		// than nothing.
+		if fs.openFromBackup(errSuperblockChecksum) == nil {
+			return fs, nil
+		}
+		fs.diag("%s, and no backup is usable", errSuperblockChecksum)
+	}
 	if primaryErr == nil {
 		if err := fs.load(sb); err != nil {
 			return nil, err
@@ -72,10 +81,12 @@ func Open(r io.ReadSeeker, off int64) (*FS, error) {
 	return fs, nil
 }
 
+var errSuperblockChecksum = errors.New("the superblock does not match its checksum")
+
 // load takes sb as the volume's superblock and reads the group descriptors.
 func (fs *FS) load(sb *Superblock) error {
 	if unsupported := sb.unsupportedIncompatFlags(); unsupported != 0 {
-		return fmt.Errorf("extfs: unsupported incompatible feature flags: 0x%08X", unsupported)
+		return &UnsupportedError{Flags: unsupported}
 	}
 	if sb.FeatureIncompat&FeatureIncompatRecover != 0 {
 		fs.diags = append(fs.diags, Diagnostic{
@@ -85,7 +96,8 @@ func (fs *FS) load(sb *Superblock) error {
 
 	fs.sb = sb
 	fs.blkSize = 1024 << sb.LogBlockSize
-	if missing := int64(sb.BlocksCount)*int64(fs.blkSize) - (fs.size - fs.off); fs.size > 0 && missing > 0 {
+	volume := int64(sb.BlocksCount) * int64(fs.blkSize) //nolint:gosec // parseSuperblock bounds the count
+	if missing := volume - (fs.size - fs.off); fs.size > 0 && missing > 0 {
 		fs.diag("the volume is larger than the image, which is missing its last %d bytes", missing)
 	}
 
@@ -147,7 +159,7 @@ func (fs *FS) openFromBackup(primaryErr error) error {
 		for _, g := range geometries {
 			byteOff := g.blockOf(int64(group)) * g.blkSize
 			sb, err := fs.readSuperblockAt(byteOff)
-			if err != nil || !g.matches(sb) {
+			if err != nil || sb.badChecksum || !g.matches(sb) {
 				continue
 			}
 			// The copies say which group they are in. One that disagrees is a
@@ -202,41 +214,40 @@ func (fs *FS) readGroupDescriptors() error {
 	// Block numbering starts at FirstDataBlock (1 on 1 KiB-block filesystems),
 	// so those blocks are not part of any group. Counting them creates a phantom
 	// trailing group whose descriptor is read out of the block bitmap.
-	dataBlocks := int64(sb.BlocksCount) - int64(sb.FirstDataBlock)
+	dataBlocks := int64(sb.BlocksCount) - int64(sb.FirstDataBlock) //nolint:gosec // parseSuperblock bounds the count
 	if dataBlocks <= 0 {
 		return fmt.Errorf("extfs: superblock has %d blocks with FirstDataBlock %d", sb.BlocksCount, sb.FirstDataBlock)
 	}
-	numGroups := int((dataBlocks + int64(sb.BlocksPerGroup) - 1) / int64(sb.BlocksPerGroup))
-	// numGroups is derived entirely from disk fields, and the table it sizes is
-	// read in one allocation: a corrupt BlocksPerGroup asks for gigabytes. The
-	// table cannot be larger than the image that holds it.
-	if fs.size > 0 {
-		maxGroups := (fs.size - fs.off) / groupDescriptorSize
-		if int64(numGroups) > maxGroups {
-			return fmt.Errorf("extfs: %d block groups need a %d-byte descriptor table, larger than the %d-byte image",
-				numGroups, int64(numGroups)*groupDescriptorSize, fs.size-fs.off)
-		}
+	groups := (dataBlocks + int64(sb.BlocksPerGroup) - 1) / int64(sb.BlocksPerGroup)
+	// The group count is derived entirely from disk fields, and the table it
+	// sizes is read in one allocation: a corrupt BlocksPerGroup asks for
+	// gigabytes. The table cannot be larger than the image that holds it.
+	if fs.size > 0 && groups > (fs.size-fs.off)/int64(sb.descSize) {
+		return fmt.Errorf("extfs: %d block groups need a %d-byte descriptor table, larger than the %d-byte image",
+			groups, groups*int64(sb.descSize), fs.size-fs.off)
 	}
+	if groups > math.MaxUint32 {
+		return fmt.Errorf("extfs: superblock describes %d block groups", groups)
+	}
+	numGroups := int(groups)
 
 	// The GDT follows the superblock in each group that carries a copy. Each
 	// descriptor is taken from the first copy where it reads and makes sense,
 	// so copies damaged in different places complete each other.
 	fs.gds = make([]GroupDescriptor, numGroups)
-	primary := int64(sb.FirstDataBlock) + 1
-	missing, err := fs.fillGroupDescriptors(primary, numGroups, fs.soundDescriptor)
+	missing, err := fs.fillGroupDescriptors(0, fs.soundDescriptor)
 	if missing == 0 {
 		return nil
 	}
 	if err == nil {
-		err = errors.New("the entries name impossible blocks")
+		err = errors.New("the entries are damaged")
 	}
 	fs.diag("primary group descriptor table: %d of %d descriptors unusable (%s); trying backups", missing, numGroups, err)
 	for _, group := range backupGroups {
-		if int(group) >= numGroups || missing == 0 {
+		if missing == 0 {
 			break
 		}
-		blk := primary + int64(group)*int64(sb.BlocksPerGroup)
-		left, _ := fs.fillGroupDescriptors(blk, numGroups, fs.soundDescriptor) // a copy that will not read supplies nothing
+		left, _ := fs.fillGroupDescriptors(group, fs.soundDescriptor) // a copy that will not read supplies nothing
 		if left < missing {
 			fs.diag("using %d descriptor(s) from the backup group descriptor table in group %d", missing-left, group)
 		}
@@ -244,7 +255,9 @@ func (fs *FS) readGroupDescriptors() error {
 	}
 	if missing > 0 {
 		// One whose bitmaps are wrong still leads to the group's inodes.
-		missing, _ = fs.fillGroupDescriptors(primary, numGroups, fs.plausibleInodeTable)
+		missing, _ = fs.fillGroupDescriptors(0, func(group int, gd GroupDescriptor, _ []byte) bool {
+			return fs.plausibleInodeTable(group, gd)
+		})
 	}
 	switch {
 	case missing == numGroups:
@@ -255,30 +268,72 @@ func (fs *FS) readGroupDescriptors() error {
 	return nil
 }
 
-// fillGroupDescriptors reads the descriptor table at gdtBlock and takes from it
-// the descriptors not found yet that accept allows, returning how many are still missing. It reads
-// a sector at a time, so a bad one costs the descriptors it holds. The error is
-// the first read failure.
-func (fs *FS) fillGroupDescriptors(gdtBlock int64, numGroups int, accept func(int, GroupDescriptor) bool) (missing int, firstErr error) {
-	const perSector = 512 / groupDescriptorSize
-	base := gdtBlock * int64(fs.blkSize)
-	for g := 0; g < numGroups; g += perSector {
-		n := min(perSector, numGroups-g)
-		buf := make([]byte, n*groupDescriptorSize)
-		if err := fs.readAt(base+int64(g)*groupDescriptorSize, buf); err != nil {
-			if firstErr == nil {
-				firstErr = err
+// descriptorBlock locates the nth block of the descriptor table. backup is 0
+// for the primary copy, or the group of the superblock whose copy is wanted.
+//
+// With meta_bg each block of descriptors is in the first group it describes, and
+// its copies in the second and the last.
+func (fs *FS) descriptorBlock(n int64, backup uint32) (int64, bool) {
+	sb := fs.sb
+	group := int64(backup)
+	offset := n
+	if sb.FeatureIncompat&FeatureIncompatMetaBG != 0 && n >= int64(sb.firstMetaBG) {
+		perBlock := int64(fs.blkSize / sb.descSize)
+		group, offset = n*perBlock, 0
+		switch backup {
+		case 0:
+		case backupGroups[0]:
+			group++
+		case backupGroups[1]:
+			group += perBlock - 1
+		default:
+			return 0, false
+		}
+		if !GroupHasSuperBackup(uint32(group), sb.FeatureROCompat&FeatureROCompatSparseSuperblock != 0) { //nolint:gosec // checked against the group count below
+			offset--
+		}
+	}
+	if group >= int64(len(fs.gds)) {
+		return 0, false
+	}
+	return int64(sb.FirstDataBlock) + group*int64(sb.BlocksPerGroup) + 1 + offset, true
+}
+
+// fillGroupDescriptors reads one copy of the descriptor table and takes from it
+// the descriptors not found yet that accept allows, returning how many are still
+// missing. It reads a sector at a time, so a bad one costs the descriptors it
+// holds. The error is the first read failure.
+func (fs *FS) fillGroupDescriptors(backup uint32, accept func(int, GroupDescriptor, []byte) bool) (missing int, firstErr error) {
+	size := fs.sb.descSize
+	perRead := max(512/size, 1)
+	perBlock := fs.blkSize / size
+	raw := make([]byte, perRead*size)
+	for g := 0; g < len(fs.gds); g += perRead {
+		n := min(perRead, len(fs.gds)-g)
+		buf := raw[:n*size]
+		clear(buf)
+		if blk, ok := fs.descriptorBlock(int64(g/perBlock), backup); ok {
+			if err := fs.readAt(blk*int64(fs.blkSize)+int64(g%perBlock*size), buf); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				clear(buf)
 			}
-			clear(buf)
 		}
 		for i := range n {
 			if fs.gds[g+i] != (GroupDescriptor{}) {
 				continue
 			}
-			gd, err := parseGroupDescriptor(buf[i*groupDescriptorSize:])
-			if err != nil || !accept(g+i, gd) {
+			b := buf[i*size:][:size]
+			gd, err := parseGroupDescriptor(b)
+			if err != nil || !accept(g+i, gd, b) {
 				missing++
 				continue
+			}
+			if backup != 0 && fs.sb.FeatureROCompat&(FeatureROCompatMetadataChecksum|FeatureROCompatGDTChecksum) != 0 {
+				// The copies are not kept up to date, so only where things are
+				// can be taken from one.
+				gd.Flags, gd.sumBits = 0, 0
 			}
 			fs.gds[g+i] = gd
 		}
@@ -286,22 +341,27 @@ func (fs *FS) fillGroupDescriptors(gdtBlock int64, numGroups int, accept func(in
 	return missing, firstErr
 }
 
-// inGroup reports whether n blocks starting at blk are inside the group, where
-// ext2 and ext3 always put the group's own metadata.
-func (fs *FS) inGroup(group int, blk uint32, n int64) bool {
-	start := int64(fs.sb.FirstDataBlock) + int64(group)*int64(fs.sb.BlocksPerGroup)
-	end := min(start+int64(fs.sb.BlocksPerGroup), int64(fs.sb.BlocksCount))
-	return blk != 0 && int64(blk) >= start && int64(blk)+n <= end
+// placed reports whether n blocks starting at blk can hold the group's metadata.
+// Without flex_bg that is always inside the group itself.
+func (fs *FS) placed(group int, blk uint64, n int64) bool {
+	start, end := int64(fs.sb.FirstDataBlock), int64(fs.sb.BlocksCount) //nolint:gosec // parseSuperblock bounds the count
+	if fs.sb.FeatureIncompat&FeatureIncompatFlexBG == 0 {
+		start += int64(group) * int64(fs.sb.BlocksPerGroup)
+		end = min(start+int64(fs.sb.BlocksPerGroup), end)
+	}
+	return blk != 0 && blk < fs.sb.BlocksCount && int64(blk) >= start && int64(blk)+n <= end //nolint:gosec // below the block count
 }
 
 func (fs *FS) plausibleInodeTable(group int, gd GroupDescriptor) bool {
 	bs := int64(fs.blkSize)
-	return fs.inGroup(group, gd.InodeTable, (int64(fs.sb.InodesPerGroup)*int64(fs.sb.InodeSize)+bs-1)/bs)
+	return fs.placed(group, gd.InodeTable, (int64(fs.sb.InodesPerGroup)*int64(fs.sb.InodeSize)+bs-1)/bs)
 }
 
-// soundDescriptor reports whether every block the descriptor names is plausible.
-func (fs *FS) soundDescriptor(group int, gd GroupDescriptor) bool {
-	return fs.plausibleInodeTable(group, gd) && fs.inGroup(group, gd.BlockBitmap, 1) && fs.inGroup(group, gd.InodeBitmap, 1)
+// soundDescriptor reports whether a descriptor matches its checksum and every
+// block it names is plausible.
+func (fs *FS) soundDescriptor(group int, gd GroupDescriptor, raw []byte) bool {
+	return fs.sb.descriptorOK(group, raw) && fs.plausibleInodeTable(group, gd) &&
+		fs.placed(group, gd.BlockBitmap, 1) && fs.placed(group, gd.InodeBitmap, 1)
 }
 
 // Superblock returns the parsed superblock. BackupGroup is non-zero when Open
@@ -327,11 +387,11 @@ func (fs *FS) ReadInode(inodeNum uint32) (*Inode, error) {
 		return nil, fmt.Errorf("extfs: inode %d: block group %d out of range", inodeNum, group)
 	}
 	gd := fs.gds[group]
-	inodeOff := int64(gd.InodeTable)*int64(fs.blkSize) + int64(localIdx)*int64(fs.sb.InodeSize)
+	inodeOff := fs.blockOffset(gd.InodeTable) + int64(localIdx)*int64(fs.sb.InodeSize)
 	if gd.InodeTable == 0 {
 		return nil, fmt.Errorf("extfs: read inode %d: the descriptor of group %d names no inode table", inodeNum, group)
 	}
-	if err := fs.checkBlock(inodeOff / int64(fs.blkSize)); err != nil {
+	if err := fs.checkBlock(gd.InodeTable + uint64(localIdx)*uint64(fs.sb.InodeSize)/uint64(fs.blkSize)); err != nil { //nolint:gosec // a block size is positive
 		return nil, fmt.Errorf("extfs: read inode %d: %w", inodeNum, err)
 	}
 	buf := make([]byte, fs.sb.InodeSize)
@@ -339,7 +399,14 @@ func (fs *FS) ReadInode(inodeNum uint32) (*Inode, error) {
 		return nil, fmt.Errorf("extfs: read inode %d: %w", inodeNum, err)
 	}
 	largeFile := fs.sb.FeatureROCompat&FeatureROCompatLargeFile != 0
-	return parseInode(buf, largeFile)
+	largeDir := fs.sb.FeatureIncompat&FeatureIncompatLargeDir != 0
+	ino, err := parseInode(buf, largeFile, largeDir)
+	if err != nil {
+		return nil, err
+	}
+	ino.Number = inodeNum
+	ino.BadChecksum = !fs.sb.inodeOK(inodeNum, buf)
+	return ino, nil
 }
 
 // readAt reads exactly len(buf) bytes at offset, relative to the FS start.

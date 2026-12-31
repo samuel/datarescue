@@ -40,6 +40,11 @@ func Info(c *Context) int {
 		c.Errorf("%s", err)
 		return subcmd.ExitFailure
 	}
+	if err := printOthers(os.Stdout, c); err != nil {
+		// The volume was described, and a table that would not read is a
+		// finding about the medium.
+		c.Errorf("looking for other filesystems: %s", err)
+	}
 	PrintMapInfo(os.Stdout, c, fmt.Sprintf("run '%s verify' for the files it cost", c.Tool))
 	return subcmd.ExitOK
 }

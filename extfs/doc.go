@@ -1,4 +1,4 @@
-// Package extfs reads ext2 and ext3 filesystems, read-only and aimed at
+// Package extfs reads ext2, ext3 and ext4 filesystems, read-only and aimed at
 // recovery from a damaged image.
 //
 // The superblock and group descriptor table both fall back to their backup
@@ -9,8 +9,9 @@
 // tolerates unreadable indirect pointer blocks by reporting the gap instead of
 // abandoning the file.
 //
-// ext4's extent trees and inline data are rejected rather than misread: both
-// reuse the i_block array for something other than block pointers.
+// Where an ext4 volume records checksums of its metadata they are verified, and
+// what does not match is treated as damage. The journal is not replayed, and an
+// encrypted volume is refused.
 //
 // Format references:
 //

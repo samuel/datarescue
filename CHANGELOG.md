@@ -12,13 +12,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fstool` recognizes Nintendo Wii disc images from their header and reports
   them as unsupported. Their partitions are AES-encrypted and hold Nintendo's
   FST filesystem, so this is detection only and reading is not supported.
+- `fstool` and `cuetool verify` read HFS+ and HFSX volumes, including one inside
+  an HFS wrapper. Files stored compressed are reported and not read.
+- `fstool` reads UDF volumes, revisions 1.02 to 2.50. A disc with both UDF and ISO
+  9660 is now read through UDF; `-fs iso` picks the other.
+- `fstool info` names every filesystem in an image that has more than one, with
+  the flags that open each. `cuetool verify` checks all of them, UDF included; its
+  JSON report has a `filesystems` list in place of `filesystem`.
+- An MBR beside an Apple partition map is read when the map leads to nothing.
+- `fstool` reads ext4 volumes: extent trees, 64-bit block numbers, files stored in
+  their inode and all layouts of the group metadata. Metadata checksums are used
+  to find damage that a read did not report. An encrypted volume is named and
+  refused.
+- `fstool` reads GUID partition tables, using the copy at the end of the disk for
+  what the first has lost.
 - `fstool` opens a FAT32 volume from its backup boot sector, an HFS volume from
   its spare master directory block, and an ISO 9660 disc from its Joliet
   descriptor when the first copy is lost.
 - `fstool extract -orphans` writes the data no directory entry names, on FAT and
   ext2/ext3 volumes. `fstool orphans` now also answers for ext2/ext3, and
   `-unallocated` includes inodes marked free.
-- `fstool -names` picks which names an ISO 9660 disc is read with.
+- `fstool -names` picks which names an ISO 9660 disc is read with, and the long
+  names of ISO 9660:1999 are read.
+- The `hfs` package has `OpenFileAt` and `OpenForkAt` for reading at any offset,
+  and `Volume.FS` for use with `io/fs`.
 - `1steptool` restores files whose catalog row was lost, as `file-NNNNNNNN.bin`,
   and uses a disk whose header is damaged.
 - CD-ROM XA (Mode 2) discs: `fstool` and `cuetool` read their filesystems,

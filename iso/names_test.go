@@ -2,8 +2,12 @@ package iso
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"io/fs"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"samuelks.com/datarescue/internal/testfixture"
@@ -144,8 +148,8 @@ func TestJolietSurvivesALostDescriptorBeforeIt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sector %d lost: %v", tc.lost, err)
 		}
-		if !r.HasJoliet() || r.FromJoliet != tc.fromJoliet || len(r.Issues()) == 0 {
-			t.Errorf("sector %d lost: Joliet %v, from Joliet %v, issues %v", tc.lost, r.HasJoliet(), r.FromJoliet, r.Issues())
+		if !r.HasJoliet() || r.PrimaryLost != tc.fromJoliet || len(r.Issues()) == 0 {
+			t.Errorf("sector %d lost: Joliet %v, from Joliet %v, issues %v", tc.lost, r.HasJoliet(), r.PrimaryLost, r.Issues())
 		}
 	}
 }
@@ -161,7 +165,7 @@ func TestVersionSuffix(t *testing.T) {
 		"release;1beta": "release;1beta",
 	} {
 		raw := encodeUCS2(name)
-		if got := r.decodeName(append(make([]byte, 33), raw...), len(raw), true); got != want {
+		if got := r.decodeName(append(make([]byte, 33), raw...), len(raw), treeJoliet); got != want {
 			t.Errorf("%q = %q; want %q", name, got, want)
 		}
 	}
@@ -202,5 +206,100 @@ func TestFSSeekClearsAFailedRead(t *testing.T) {
 	}
 	if n, err := f.Read(make([]byte, 10)); n != 10 || err != nil {
 		t.Errorf("read after a seek = %d, %v; want 10 bytes", n, err)
+	}
+}
+
+// Most writers give the enhanced descriptor the primary tree. The fixture is
+// from pycdlib at interchange level 4.
+func TestEnhancedNamesInTheSharedTree(t *testing.T) {
+	t.Parallel()
+	img := testfixture.Bytes(t, filepath.Join("testdata", "pycdlib-enhanced.iso.gz"))
+	want := []string{
+		"/A directory with a long name/",
+		"/A directory with a long name/" + strings.Repeat("n", 150) + ".text",
+		"/ends with a dot.",
+	}
+	for _, lost := range []bool{false, true} {
+		var r *Reader
+		if lost {
+			r = openLosing(t, img, 16)
+		} else {
+			r = openLosing(t, img)
+		}
+		if r.PrimaryLost != lost || r.HasEnhanced() != lost || r.VolumeLabel() != "ENHANCED" {
+			t.Errorf("primary lost %v, enhanced tree %v, label %q", r.PrimaryLost, r.HasEnhanced(), r.VolumeLabel())
+		}
+		var got []string
+		if err := r.Walk(func(e DirEntry) error {
+			got = append(got, e.Path)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("lost %v: names = %q", lost, got)
+		}
+	}
+}
+
+func TestEnhancedTreeOfItsOwn(t *testing.T) {
+	t.Parallel()
+	const long = "A name; longer than 8.3 allows.document"
+	build := func(joliet bool) []byte {
+		b := newISOBuilder()
+		for range 23 {
+			b.alloc()
+		}
+		b.buildPVD(20, 2048, "PLAIN")
+		evd := b.sector(17)
+		copy(evd, "\x02CD001\x02")
+		binary.LittleEndian.PutUint16(evd[128:], 2048)
+		binary.BigEndian.PutUint16(evd[130:], 2048)
+		putRootDirRecord(evd, 156, 21, 2048)
+		if joliet {
+			b.buildJolietSVD(18, 22, 2048, "JOLIET")
+		} else {
+			copy(b.sector(18), "\x00CD001\x01")
+		}
+		b.buildSetTerminator(19)
+		putDirRecord(b.sector(20), dotEntries(b.sector(20), 20, 20), 0, 0, false, []byte("ANAMELON.DOC;1"))
+		putDirRecord(b.sector(21), dotEntries(b.sector(21), 21, 21), 0, 0, false, []byte(long))
+		putDirRecord(b.sector(22), dotEntries(b.sector(22), 22, 22), 0, 0, false, padUCS2("joliet", 12))
+		return flatten(b)
+	}
+	first := func(r *Reader) string {
+		t.Helper()
+		var name string
+		if err := r.Walk(func(e DirEntry) error {
+			name = e.Path
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+
+	r := openLosing(t, build(false))
+	if got := first(r); got != "/"+long || r.Names() != "ISO 9660:1999" {
+		t.Errorf("name %q from %s", got, r.Names())
+	}
+	if err := r.UseNames(NamesISO); err != nil || first(r) != "/ANAMELON.DOC" {
+		t.Errorf("8.3 names: %v, %q", err, first(r))
+	}
+
+	// Joliet is preferred, and either tree stands in for the other.
+	r = openLosing(t, build(true))
+	if got := first(r); got != "/joliet" {
+		t.Errorf("with Joliet: %q", got)
+	}
+	if err := r.UseNames(NamesEnhanced); err != nil || first(r) != "/"+long {
+		t.Errorf("asked for: %v, %q", err, first(r))
+	}
+	if got := first(openLosing(t, build(true), 22)); got != "/"+long {
+		t.Errorf("with the Joliet root lost: %q", got)
+	}
+	if got := first(openLosing(t, build(false), 21)); got != "/ANAMELON.DOC" {
+		t.Errorf("with the enhanced root lost: %q", got)
 	}
 }

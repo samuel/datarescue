@@ -1,6 +1,8 @@
 package extdrv
 
 import (
+	"bytes"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -185,6 +187,20 @@ func TestCatRefusesWhatHasNoData(t *testing.T) {
 		out := testout.CaptureStdout(t, func() { code = fstool.Cat(c) })
 		if code != subcmd.ExitFailure || out != "" {
 			t.Errorf("cat %s = %d with %q; want it refused", name, code, out)
+		}
+	}
+}
+
+func TestUnsupportedExt4IsNamed(t *testing.T) {
+	data := testext.Build()
+	binary.LittleEndian.PutUint32(data[testext.BlockSize+96:], 0x8010242) // two features that are read, one that is not and an unknown one
+	v := New().Probe(bytes.NewReader(data), 0, int64(len(data)))
+	if v.Kind != fstool.Unsupported {
+		t.Fatalf("verdict = %+v; want Unsupported", v)
+	}
+	for _, want := range []string{"ext4", "not supported: encrypt, 0x8000000"} {
+		if !strings.Contains(v.Err.Error(), want) {
+			t.Errorf("%q lacks %q", v.Err, want)
 		}
 	}
 }

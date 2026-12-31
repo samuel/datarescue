@@ -45,7 +45,7 @@ func TestFilesPastTheEndOfTheBINAreMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, deep := range []bool{false, true} {
-		fsr := CheckFilesystem(src, isoTracks, vr)
+		fsr := checkFilesystem(t, src, isoTracks, vr)
 		if deep {
 			DeepVerifyFiles(src, isoTracks, fsr)
 		}
@@ -70,7 +70,7 @@ func TestSoundAppleDiscHasNoIssues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsr := CheckFilesystem(src, isoTracks, vr)
+	fsr := checkFilesystem(t, src, isoTracks, vr)
 	if fsr.Type != FSHFS || len(fsr.Files) == 0 {
 		t.Fatalf("found %s with %d files", fsr.Type, len(fsr.Files))
 	}
@@ -78,7 +78,7 @@ func TestSoundAppleDiscHasNoIssues(t *testing.T) {
 		t.Errorf("issues %v, notes %v, missing %d", fsr.Issues, fsr.Notes, fsr.MissingSectors)
 	}
 
-	fsr = CheckFilesystem(openSource(t, writeBin(t, img[:len(img)/2/2048*2048]), ""), isoTracks,
+	fsr = checkFilesystem(t, openSource(t, writeBin(t, img[:len(img)/2/2048*2048]), ""), isoTracks,
 		&VerifyResult{TotalSectors: int64(len(img) / 2 / 2048), Sectors: make([]SectorState, len(img)/2/2048)})
 	if fsr.MissingSectors == 0 {
 		t.Error("half of the disc is gone and nothing is missing")
@@ -95,8 +95,46 @@ func TestAppleDiscWithoutItsFirstBlock(t *testing.T) {
 		img = append(img, make([]byte, testiso.SectorSize-n)...)
 	}
 	mapText := testapm.DamageRange(img, [2]int{0, 512})
-	fsr := CheckFilesystem(openSource(t, writeBin(t, img), mapText), isoTracks, nil)
+	fsr := checkFilesystem(t, openSource(t, writeBin(t, img), mapText), isoTracks, nil)
 	if fsr.Type != FSHFS || len(fsr.Files) == 0 || len(fsr.Issues) == 0 {
 		t.Errorf("found %s with %d files and issues %v", fsr.Type, len(fsr.Files), fsr.Issues)
+	}
+}
+
+// A hybrid disc is checked through every filesystem it holds.
+func TestCheckFilesystemsOnAHybridDisc(t *testing.T) {
+	t.Parallel()
+	vol := testfixture.Bytes(t, filepath.Join("..", "hfs", "testdata", "disk.img.gz"))
+	img := testapm.Hybrid(testiso.Build(), vol)
+	all := CheckFilesystems(openSource(t, writeBin(t, img), ""), isoTracks, nil)
+	if len(all) != 2 || all[0].Type != FSISO9660 || all[1].Type != FSHFS {
+		t.Fatalf("found %v", all)
+	}
+	for _, res := range all {
+		if len(res.Files) == 0 || len(res.Issues) != 0 {
+			t.Errorf("%s: %d files, issues %v", res.Type, len(res.Files), res.Issues)
+		}
+	}
+}
+
+func TestCheckFilesystemsOnABridgeDisc(t *testing.T) {
+	t.Parallel()
+	img := testfixture.Bytes(t, filepath.Join("..", "udf", "testdata", "bridge.img.gz"))
+	src := openSource(t, writeBin(t, img), "")
+	vr, err := VerifyBIN(src, isoTracks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := CheckFilesystems(src, isoTracks, vr)
+	if len(all) != 2 || all[0].Type != FSUDF || all[1].Type != FSISO9660 {
+		t.Fatalf("found %d filesystems, the first %s", len(all), all[0].Type)
+	}
+	if len(all[0].Files) == 0 || len(all[0].Files) != len(all[1].Files) {
+		t.Errorf("%d files through UDF and %d through ISO 9660", len(all[0].Files), len(all[1].Files))
+	}
+	for _, res := range all {
+		if len(res.Issues) != 0 || res.MissingSectors != 0 {
+			t.Errorf("%s: issues %v, %d missing", res.Type, res.Issues, res.MissingSectors)
+		}
 	}
 }

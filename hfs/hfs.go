@@ -16,7 +16,7 @@ const logicalBlockSize = 512
 
 var Signature = [2]byte{0x42, 0x44}
 
-// Volume is an open HFS volume. It is not safe for concurrent use: the extents
+// Volume is an open HFS, HFS+ or HFSX volume. It is not safe for concurrent use: the extents
 // overflow file and the catalog fork are both parsed on first need and cached
 // on the Volume, so two goroutines reading files at once race on those fields.
 // Use one goroutine per Volume, or guard it with a lock.
@@ -32,9 +32,14 @@ type Volume struct {
 	// from the end of the volume and nothing inside the volume says where that
 	// is.
 	size int64
-	MDB  MDB
-	// FromSpare is set when MDB is the spare copy.
+	// MDB is the master directory block of an HFS volume. Header is the volume
+	// header of an HFS+ or HFSX one, and nil on HFS.
+	MDB    MDB
+	Header *VolumeHeader
+	// FromSpare is set when MDB or Header is the spare copy.
 	FromSpare bool
+	// Wrapped is set for an HFS+ volume found inside an HFS one.
+	Wrapped bool
 
 	// diags are the problems noticed so far, drained by Diagnostics.
 	diags []Diagnostic
@@ -74,15 +79,47 @@ var ErrNotHFS = errors.New("hfs: no HFS master directory block found")
 // computed from the MDB's geometry, so a zero or absurd allocation block size
 // has to be refused here rather than surfacing later as an opaque read failure
 // at a nonsensical offset.
+//
+// An HFS volume that only wraps an HFS+ one is opened as the volume inside it:
+// the wrapper's own catalog holds little but a note saying where the files are.
 func Open(r io.ReaderAt, off, size int64) (*Volume, error) {
+	outer, err := openAt(r, off, size)
+	if err != nil {
+		return nil, err
+	}
+	if outer.Header != nil || outer.MDB.EmbeddedVolumeSignature != EmbeddedSignature {
+		return outer, nil
+	}
+	at, length := outer.embedded()
+	if size > 0 {
+		length = min(length, off+size-at)
+	}
+	if length <= 0 {
+		return nil, fmt.Errorf("hfs: this HFS volume wraps an HFS+ volume recorded at byte %d, past its end", at)
+	}
+	v, err := openAt(r, at, length)
+	switch {
+	case errors.Is(err, ErrNotHFS):
+		// The wrapper says one is here, so this is damage and not another format.
+		return nil, fmt.Errorf("hfs: this HFS volume wraps an HFS+ volume that is not at byte %d: %s", at, err) //nolint:errorlint // see above
+	case err != nil:
+		return nil, fmt.Errorf("hfs: the HFS+ volume at byte %d inside an HFS volume: %w", at, err)
+	case v.Header == nil:
+		return nil, fmt.Errorf("hfs: this HFS volume wraps an HFS+ volume, but byte %d holds another HFS one", at)
+	}
+	v.Wrapped = true
+	v.FromSpare = v.FromSpare || outer.FromSpare
+	v.diags = append(outer.diags, v.diags...)
+	return v, nil
+}
+
+// openAt opens the volume at off, whichever format it has.
+func openAt(r io.ReaderAt, off, size int64) (*Volume, error) {
 	v := &Volume{r: r, base: off, size: size}
 
-	mdb, primaryErr := v.readMDB(mdbOffset)
+	primaryErr := v.readHeader(mdbOffset)
 	if primaryErr == nil {
-		if err := v.checkAlternate(mdb); err != nil {
-			return nil, err
-		}
-		v.MDB = *mdb
+		v.checkAlternate()
 		return v.finish()
 	}
 
@@ -91,16 +128,14 @@ func Open(r io.ReaderAt, off, size int64) (*Volume, error) {
 	if size <= 0 {
 		return nil, primaryErr
 	}
-	alt, altErr := v.readMDB(altMDBOffset(size))
-	if altErr != nil {
+	if err := v.readHeader(altMDBOffset(size)); err != nil {
 		// The volume genuinely does not open, and the primary failure is the
 		// one worth reporting: it separates "this is not HFS" from "the master
 		// directory block was never recovered".
 		return nil, primaryErr
 	}
-	v.diag(DiagAlternateMDB, 0, "the master directory block would not read (%s); using the spare copy at byte %d",
+	v.diag(DiagAlternateMDB, 0, "the volume's header would not read (%s); using the spare copy at byte %d",
 		primaryErr, altMDBOffset(size))
-	v.MDB = *alt
 	v.FromSpare = true
 	if err := v.checkCatalogHeader(); err != nil {
 		return nil, fmt.Errorf("%w; the spare copy belongs to a volume that starts elsewhere: %w", primaryErr, err)
@@ -134,62 +169,142 @@ const mdbOffset = 2 * logicalBlockSize
 // logical blocks from the end of the volume.
 func altMDBOffset(size int64) int64 { return size - 2*logicalBlockSize }
 
-// readMDB reads and validates one copy of the master directory block.
-func (v *Volume) readMDB(off int64) (*MDB, error) {
+// readHeader reads and validates one copy of the master directory block or the
+// HFS+ volume header, which sit in the same places, and stores it.
+func (v *Volume) readHeader(off int64) error {
 	buf := make([]byte, logicalBlockSize)
 	if _, err := v.readAt(buf, off); err != nil {
-		return nil, fmt.Errorf("hfs: read MDB at %d: %w", off, err)
+		return fmt.Errorf("hfs: read the volume's header at %d: %w", off, err)
+	}
+	if isHFSPlus(buf) {
+		var h VolumeHeader
+		if err := binary.Read(bytes.NewReader(buf), binary.BigEndian, &h); err != nil {
+			return fmt.Errorf("hfs: read volume header at %d: %w", off, err)
+		}
+		if err := validateHeader(&h); err != nil {
+			return err
+		}
+		v.Header = &h
+		return nil
 	}
 	var mdb MDB
 	if err := binary.Read(bytes.NewReader(buf), binary.BigEndian, &mdb); err != nil {
-		return nil, fmt.Errorf("hfs: read MDB at %d: %w", off, err)
+		return fmt.Errorf("hfs: read MDB at %d: %w", off, err)
 	}
 	if mdb.Signature != Signature {
-		return nil, fmt.Errorf("%w: signature %q at byte %d, expected %q", ErrNotHFS, mdb.Signature, off, Signature)
+		return fmt.Errorf("%w: signature %q at byte %d, expected %q", ErrNotHFS, mdb.Signature, off, Signature)
 	}
 	if err := validateMDB(&mdb); err != nil {
-		return nil, err
+		return err
 	}
-	return &mdb, nil
+	v.MDB = mdb
+	return nil
 }
 
 // checkAlternate cross-checks the spare copy against the one in use. It costs
 // one read and catches a volume resized under a stale copy.
-func (v *Volume) checkAlternate(mdb *MDB) error {
+func (v *Volume) checkAlternate() {
 	if v.size <= 0 {
-		return nil
+		return
 	}
-	alt, err := v.readMDB(altMDBOffset(v.size))
-	if err != nil {
-		v.diag(DiagMDBMismatch, 0, "the spare master directory block could not be read (%s)", err)
-		return nil
+	alt := &Volume{r: v.r, base: v.base, size: v.size}
+	if err := alt.readHeader(altMDBOffset(v.size)); err != nil {
+		v.diag(DiagMDBMismatch, 0, "the spare copy of the volume's header could not be read (%s)", err)
+		return
 	}
-	if alt.AllocationBlockSize != mdb.AllocationBlockSize ||
-		alt.AllocationBlocks != mdb.AllocationBlocks ||
-		alt.AllocationStartBlock != mdb.AllocationStartBlock {
+	if alt.blockBytes() != v.blockBytes() || alt.Blocks() != v.Blocks() || alt.blockStart() != v.blockStart() {
 		v.diag(DiagMDBMismatch, 0,
-			"the two master directory blocks disagree about the geometry: %d blocks of %d starting at %d, against %d of %d starting at %d",
-			mdb.AllocationBlocks, mdb.AllocationBlockSize, mdb.AllocationStartBlock,
-			alt.AllocationBlocks, alt.AllocationBlockSize, alt.AllocationStartBlock)
+			"the two copies of the volume's header disagree about the geometry: %d blocks of %d starting at byte %d, against %d of %d starting at %d",
+			v.Blocks(), v.blockBytes(), v.blockStart(), alt.Blocks(), alt.blockBytes(), alt.blockStart())
 	}
-	return nil
 }
 
-// finish completes an opened volume, refusing the one shape that would
-// otherwise open as an almost-empty disk.
+// finish completes an opened volume.
 func (v *Volume) finish() (*Volume, error) {
 	if err := v.boundAllocationArea(); err != nil {
 		return nil, err
 	}
-	if v.MDB.EmbeddedVolumeSignature == EmbeddedSignature {
-		// The wrapper's own catalog holds one or two placeholder items, so
-		// opening it succeeds and lists almost nothing. "This disk is empty" is
-		// the most misleading answer a recovery tool can give, so this fails
-		// and reports where the real volume is.
-		off, size := v.embedded()
-		return nil, &EmbeddedHFSPlusError{Offset: off, Size: size}
+	if v.Header != nil && v.Header.Attributes&KHFSVolumeUnmountedBit == 0 {
+		v.diag(DiagUncleanUnmount, 0,
+			"the volume was not unmounted cleanly, so its last changes may be missing; a journal is not replayed")
 	}
 	return v, nil
+}
+
+// blockBytes is the volume's allocation block size in bytes.
+func (v *Volume) blockBytes() int64 {
+	if v.Header != nil {
+		return int64(v.Header.BlockSize)
+	}
+	return int64(v.MDB.AllocationBlockSize)
+}
+
+// Blocks is how many allocation blocks the volume has.
+func (v *Volume) Blocks() uint32 {
+	if v.Header != nil {
+		return v.Header.TotalBlocks
+	}
+	return uint32(v.MDB.AllocationBlocks)
+}
+
+// BlockSize is the size of an allocation block in bytes.
+func (v *Volume) BlockSize() int64 { return v.blockBytes() }
+
+// Bytes is the space the allocation blocks cover.
+func (v *Volume) Bytes() int64 { return int64(v.Blocks()) * v.blockBytes() }
+
+// blockStart is where allocation block 0 is within the volume.
+func (v *Volume) blockStart() int64 {
+	if v.Header != nil {
+		return 0
+	}
+	return int64(v.MDB.AllocationStartBlock) * logicalBlockSize
+}
+
+// Format names the volume's format.
+func (v *Volume) Format() string {
+	switch {
+	case v.Header == nil:
+		return "HFS"
+	case v.Header.Signature == [2]byte{'H', 'X'}:
+		return "HFSX"
+	}
+	return "HFS+"
+}
+
+// CaseSensitive reports whether two names in one folder can differ only in
+// case.
+func (v *Volume) CaseSensitive() bool {
+	if v.Header == nil || v.Header.Signature != [2]byte{'H', 'X'} {
+		return false
+	}
+	head, _, err := readBTreeHeader(v.catalogFork())
+	return err == nil && head.KeyCompareType == keyCompareBinary
+}
+
+// keyCompareBinary is the B-tree key comparison of a case-sensitive catalog.
+const keyCompareBinary = 0xBC
+
+var errStop = errors.New("stop")
+
+// Label is the volume's name. HFS+ keeps it only as the root folder's name, so
+// it is empty when that record is lost.
+func (v *Volume) Label() string {
+	if v.Header == nil {
+		return v.MDB.Label()
+	}
+	var label string
+	//nolint:errcheck // damage to the catalog is reported when it is listed
+	v.WalkCatalog(func(recs CatalogRecords) error {
+		for _, d := range recs.Dirs {
+			if d.CNID == RootFolderID {
+				label = d.Name
+				return errStop
+			}
+		}
+		return nil
+	})
+	return label
 }
 
 // boundAllocationArea clamps the declared allocation-block count to what the
@@ -206,18 +321,21 @@ func (v *Volume) boundAllocationArea() error {
 	if v.size <= 0 {
 		return nil
 	}
-	start := int64(v.MDB.AllocationStartBlock) * logicalBlockSize
-	end := start + int64(v.MDB.AllocationBlocks)*int64(v.MDB.AllocationBlockSize)
+	start, declared := v.blockStart(), v.Blocks()
+	end := start + v.Bytes()
 	if end <= v.size {
 		return nil
 	}
-	declared := v.MDB.AllocationBlocks
-	fit := (v.size - start) / int64(v.MDB.AllocationBlockSize)
+	fit := (v.size - start) / v.blockBytes()
 	if fit <= 0 {
 		return fmt.Errorf("hfs: the allocation area starts at byte %d, past the %d bytes the volume holds", start, v.size)
 	}
-	//nolint:gosec // fit is below the declared count, which is itself a uint16
-	v.MDB.AllocationBlocks = uint16(fit)
+	//nolint:gosec // fit is below the declared count, which has the same width
+	if v.Header != nil {
+		v.Header.TotalBlocks = uint32(fit)
+	} else {
+		v.MDB.AllocationBlocks = uint16(fit)
+	}
 	v.diag(DiagAllocationAreaTruncated, 0,
 		"the volume declares %d allocation blocks ending %d bytes past its %d-byte length; reading only the %d that fit",
 		declared, end-v.size, v.size, fit)
@@ -277,14 +395,10 @@ func (v *Volume) readAtN(off int64, buf []byte) (int, error) {
 // the volume was opened over — the volume's own base is already in it, so the
 // result can be handed straight to a rescue map.
 //
-// The block number is a uint16 and the block size is capped at 32 MiB, so the
-// product cannot come near overflowing int64 and needs no guard.
-func (v *Volume) AllocBlockOffset(n uint16) int64 {
-	return v.base + v.allocBlockByteOffset(uint32(n))
-}
-
-func (v *Volume) allocBlockByteOffset(n uint32) int64 {
-	return int64(v.MDB.AllocationStartBlock)*logicalBlockSize + int64(n)*int64(v.MDB.AllocationBlockSize)
+// The block size is capped at 64 MiB, so the product cannot come near
+// overflowing int64 and needs no guard.
+func (v *Volume) AllocBlockOffset(n uint32) int64 {
+	return v.base + v.blockStart() + int64(n)*v.blockBytes()
 }
 
 // catalogFork returns the catalog file's extents, including any held in the
@@ -299,7 +413,10 @@ func (v *Volume) catalogFork() *fork {
 	}
 	ref := ForkRef{
 		CNID: CatalogFileID, Type: ForkTypeData,
-		Extents: v.MDB.CatalogFileExtentsRecord, Size: int64(v.MDB.CatalogSize),
+		Extents: v.MDB.CatalogFileExtentsRecord.wide(), Size: int64(v.MDB.CatalogSize),
+	}
+	if v.Header != nil {
+		ref.Extents, ref.Size = v.Header.CatalogFile.Extents, v.Header.CatalogFile.size()
 	}
 	// openFork classifies what the extents do not cover, so a catalog that
 	// depends on the extents overflow file and comes back short is marked
@@ -308,7 +425,7 @@ func (v *Volume) catalogFork() *fork {
 	// chain the overflow file could not supply.
 	f, err := v.openFork(ref)
 	if err != nil {
-		f = &fork{v: v, ref: ref, extents: v.MDB.CatalogFileExtentsRecord[:], size: ref.Size}
+		f = &fork{v: v, ref: ref, extents: ref.Extents[:], size: ref.Size}
 	}
 	v.catalog = f
 	return v.catalog
@@ -333,14 +450,17 @@ type RawFile struct {
 	Name        string
 	CNID        uint32
 	DataExtents ExtentsRecord
-	DataSize    uint32 // logical EOF of data fork
+	DataSize    int64 // logical EOF of data fork
 	// RsrcExtents and RsrcSize are the resource fork, which on a classic Mac
 	// volume is where much of the content actually is.
 	RsrcExtents               ExtentsRecord
-	RsrcSize                  uint32
+	RsrcSize                  int64
 	Created, Modified, Backup MacTime
 	// FInfo and FXInfo are the record's Finder information exactly as stored.
 	FInfo, FXInfo [16]byte
+	// Flags and Permissions are recorded by HFS+ only.
+	Flags       uint16
+	Permissions Permissions
 }
 
 // RawDir is one directory entry.
@@ -349,9 +469,10 @@ type RawDir struct {
 	Name     string
 	CNID     uint32
 	// Valence is how many files and folders the directory holds.
-	Valence                   uint16
+	Valence                   uint32
 	Created, Modified, Backup MacTime
 	FInfo, FXInfo             [16]byte
+	Permissions               Permissions // HFS+ only
 }
 
 // RawThread is one thread record: the catalog's own map from a node ID back to
@@ -383,7 +504,7 @@ func (v *Volume) catalogNodeCount(nodeSize uint16, declared uint32) uint32 {
 	if nodeSize == 0 {
 		return 0
 	}
-	room := int64(v.MDB.CatalogSize) / int64(nodeSize)
+	room := min(v.catalogFork().size, v.Bytes()) / int64(nodeSize)
 	if room < int64(declared) {
 		//nolint:gosec // room is below declared, itself a uint32
 		return uint32(room)
@@ -439,10 +560,13 @@ func (v *Volume) WalkCatalog(fn func(CatalogRecords) error) ([]CatalogIssue, err
 	btHead, nodeSize, headErr := readBTreeHeader(v.catalogFork())
 	if headErr != nil {
 		// Only the header says where the leaves begin, so every node is looked
-		// at instead. A catalog's nodes are always 512 bytes.
+		// at instead. On HFS a catalog's nodes are always 512 bytes.
 		issues = append(issues, CatalogIssue{Err: fmt.Errorf("hfs: the catalog's header is lost, so all of it was searched: %w", headErr)})
 		btHead = BTreeHeader{TotalNodeCount: math.MaxUint32}
 		nodeSize = logicalBlockSize
+		if v.Header != nil {
+			nodeSize = guessNodeSize(v.catalogFork())
+		}
 	}
 
 	w := &catalogWalker{v: v, fn: fn, nodeSize: nodeSize, issues: issues, visited: make(map[uint32]struct{})}
@@ -540,7 +664,7 @@ func (w *catalogWalker) node(nodeNum uint32) (uint32, error) {
 	}
 
 	var desc BTreeDescriptor
-	if err := binary.Read(bytes.NewReader(node[:14]), binary.BigEndian, &desc); err != nil {
+	if err := binary.Read(bytes.NewReader(node[:btreeDescriptorSize]), binary.BigEndian, &desc); err != nil {
 		return 0, fmt.Errorf("hfs: read node %d descriptor: %w", nodeNum, err)
 	}
 	if desc.NodeType != BTreeNodeTypeLeaf {
@@ -558,117 +682,98 @@ func (w *catalogWalker) node(nodeNum uint32) (uint32, error) {
 }
 
 func (w *catalogWalker) records(currentNode uint32, node []byte, desc BTreeDescriptor) CatalogRecords {
-	nodeSize := w.nodeSize
+	decode := decodeRecord
+	if w.v.Header != nil {
+		decode = decodePlusRecord
+	}
 	var recs CatalogRecords
-
-	// Record offsets are stored at the end of the node, counting backwards
-	// from nodeSize - 2. A malformed record costs only itself: the rest of the
-	// node is still decoded.
+	// A malformed record costs only itself: the rest of the node is still
+	// decoded.
 	for i := range int(desc.RecordCount) {
-		offPos := int(nodeSize) - 2*(i+1)
-		if offPos < 0 {
-			w.issue(currentNode, fmt.Errorf("hfs: record count %d does not fit in node size %d", desc.RecordCount, nodeSize))
+		key, data, err := splitRecord(node, i, w.v.keyLengthSize())
+		if errors.Is(err, errRecordCount) {
+			w.issue(currentNode, fmt.Errorf("hfs: record count %d does not fit in node size %d", desc.RecordCount, len(node)))
 			break
 		}
-		recordOffset := int(binary.BigEndian.Uint16(node[offPos : offPos+2]))
-		if recordOffset >= int(nodeSize) {
-			w.issue(currentNode, fmt.Errorf("hfs: record %d offset %d exceeds node size %d", i, recordOffset, nodeSize))
-			continue
+		if err == nil {
+			err = decode(key, data, &recs)
 		}
-
-		// HFS catalog keys are variable length and the length byte excludes itself.
-		// Widths are compared as int so the sum cannot wrap.
-		keyLen := int(node[recordOffset])
-		if recordOffset+keyLen+1 > int(nodeSize) {
-			w.issue(currentNode, fmt.Errorf("hfs: key at offset %d exceeds node size", recordOffset))
-			continue
-		}
-		key := node[recordOffset : recordOffset+keyLen+1]
-
-		// Pad short keys out to the full 38-byte CatalogKey.
-		var catKey CatalogKey
-		var keyBuf [38]byte
-		copy(keyBuf[:], key)
-		if err := binary.Read(bytes.NewReader(keyBuf[:]), binary.BigEndian, &catKey); err != nil {
-			w.issue(currentNode, fmt.Errorf("hfs: read catalog key in record %d: %w", i, err))
-			continue
-		}
-
-		// The data record follows the key at the next even offset.
-		dataOffset := recordOffset + keyLen + 1
-		if dataOffset%2 != 0 {
-			dataOffset++
-		}
-		if dataOffset >= int(nodeSize) {
-			w.issue(currentNode, fmt.Errorf("hfs: record %d data offset %d exceeds node size %d", i, dataOffset, nodeSize))
-			continue
-		}
-
-		recordType := int16(node[dataOffset])
-
-		// NameLength is a disk byte and can exceed the fixed-size Name field.
-		// HFS names are Mac OS Roman, not UTF-8.
-		name := decodeMacRoman(catKey.Name[:min(int(catKey.NameLength), len(catKey.Name))])
-
-		switch recordType {
-		case CatalogRecordFolder:
-			var folder CatalogFolder
-			if err := binary.Read(bytes.NewReader(node[dataOffset:]), binary.BigEndian, &folder); err != nil {
-				w.issue(currentNode, fmt.Errorf("hfs: read folder record %d: %w", i, err))
-				continue
-			}
-			recs.Dirs = append(recs.Dirs, RawDir{
-				ParentID: catKey.ParentID,
-				Name:     name,
-				CNID:     folder.CNID,
-				Valence:  folder.Valence,
-				Created:  MacTime(folder.CreateDate),
-				Modified: MacTime(folder.ModifyDate),
-				Backup:   MacTime(folder.BackupDate),
-				FInfo:    folder.FinderInfo,
-				FXInfo:   folder.FinderInfoExt,
-			})
-		case CatalogRecordFile:
-			var file CatalogFile
-			if err := binary.Read(bytes.NewReader(node[dataOffset:]), binary.BigEndian, &file); err != nil {
-				w.issue(currentNode, fmt.Errorf("hfs: read file record %d: %w", i, err))
-				continue
-			}
-			// FInfo is 16 bytes and the record splits it: the type code is
-			// its own field and the other twelve follow.
-			var fInfo [16]byte
-			binary.BigEndian.PutUint32(fInfo[0:4], file.FileType)
-			copy(fInfo[4:16], file.FinderInfo[:])
-			recs.Files = append(recs.Files, RawFile{
-				ParentID:    catKey.ParentID,
-				Name:        name,
-				CNID:        file.CNID,
-				DataExtents: file.DataExtents,
-				DataSize:    file.DataForkLogicalSize,
-				RsrcExtents: file.RsrcExtents,
-				RsrcSize:    file.RsrcForkLogicalSize,
-				Created:     MacTime(file.CreateDate),
-				Modified:    MacTime(file.ModifyDate),
-				Backup:      MacTime(file.BackupDate),
-				FInfo:       fInfo,
-				FXInfo:      file.FinderInfoExt,
-			})
-		case CatalogRecordFolderThread, CatalogRecordFileThread:
-			// A thread record's key holds the node ID it describes in the
-			// ParentID field, and its body holds the real parent and name.
-			var thread CatalogThread
-			if err := binary.Read(bytes.NewReader(node[dataOffset:]), binary.BigEndian, &thread); err != nil {
-				w.issue(currentNode, fmt.Errorf("hfs: read thread record %d: %w", i, err))
-				continue
-			}
-			recs.Threads = append(recs.Threads, RawThread{
-				CNID:     catKey.ParentID,
-				ParentID: thread.ParentID,
-				Name:     decodeMacRoman(thread.Name[:min(int(thread.NameLength), len(thread.Name))]),
-			})
+		if err != nil {
+			w.issue(currentNode, fmt.Errorf("record %d: %w", i, err))
 		}
 	}
 	return recs
+}
+
+// decodeRecord adds one HFS catalog record to recs. key starts with its length
+// byte.
+func decodeRecord(key, data []byte, recs *CatalogRecords) error {
+	// Pad short keys out to the full 38-byte CatalogKey.
+	var catKey CatalogKey
+	var keyBuf [38]byte
+	copy(keyBuf[:], key)
+	if err := binary.Read(bytes.NewReader(keyBuf[:]), binary.BigEndian, &catKey); err != nil {
+		return fmt.Errorf("hfs: read catalog key: %w", err)
+	}
+	// NameLength is a disk byte and can exceed the fixed-size Name field. HFS
+	// names are Mac OS Roman, not UTF-8.
+	name := decodeMacRoman(catKey.Name[:min(int(catKey.NameLength), len(catKey.Name))])
+
+	switch int16(data[0]) {
+	case CatalogRecordFolder:
+		var folder CatalogFolder
+		if err := binary.Read(bytes.NewReader(data), binary.BigEndian, &folder); err != nil {
+			return fmt.Errorf("hfs: read folder record: %w", err)
+		}
+		recs.Dirs = append(recs.Dirs, RawDir{
+			ParentID: catKey.ParentID,
+			Name:     name,
+			CNID:     folder.CNID,
+			Valence:  uint32(folder.Valence),
+			Created:  MacTime(folder.CreateDate),
+			Modified: MacTime(folder.ModifyDate),
+			Backup:   MacTime(folder.BackupDate),
+			FInfo:    folder.FinderInfo,
+			FXInfo:   folder.FinderInfoExt,
+		})
+	case CatalogRecordFile:
+		var file CatalogFile
+		if err := binary.Read(bytes.NewReader(data), binary.BigEndian, &file); err != nil {
+			return fmt.Errorf("hfs: read file record: %w", err)
+		}
+		// FInfo is 16 bytes and the record splits it: the type code is its own
+		// field and the other twelve follow.
+		var fInfo [16]byte
+		binary.BigEndian.PutUint32(fInfo[0:4], file.FileType)
+		copy(fInfo[4:16], file.FinderInfo[:])
+		recs.Files = append(recs.Files, RawFile{
+			ParentID:    catKey.ParentID,
+			Name:        name,
+			CNID:        file.CNID,
+			DataExtents: file.DataExtents.wide(),
+			DataSize:    int64(file.DataForkLogicalSize),
+			RsrcExtents: file.RsrcExtents.wide(),
+			RsrcSize:    int64(file.RsrcForkLogicalSize),
+			Created:     MacTime(file.CreateDate),
+			Modified:    MacTime(file.ModifyDate),
+			Backup:      MacTime(file.BackupDate),
+			FInfo:       fInfo,
+			FXInfo:      file.FinderInfoExt,
+		})
+	case CatalogRecordFolderThread, CatalogRecordFileThread:
+		// A thread record's key holds the node ID it describes in the ParentID
+		// field, and its body holds the real parent and name.
+		var thread CatalogThread
+		if err := binary.Read(bytes.NewReader(data), binary.BigEndian, &thread); err != nil {
+			return fmt.Errorf("hfs: read thread record: %w", err)
+		}
+		recs.Threads = append(recs.Threads, RawThread{
+			CNID:     catKey.ParentID,
+			ParentID: thread.ParentID,
+			Name:     decodeMacRoman(thread.Name[:min(int(thread.NameLength), len(thread.Name))]),
+		})
+	}
+	return nil
 }
 
 // catalogParent is a node's parent and name, from whichever record supplied it.
@@ -738,6 +843,7 @@ func (v *Volume) List() ([]Entry, []CatalogIssue, error) {
 		e := Entry{
 			Name: d.Name, CNID: d.CNID, ParentID: d.ParentID, IsDir: true,
 			Valence: d.Valence, Created: d.Created, Modified: d.Modified, Backup: d.Backup,
+			Permissions: d.Permissions,
 		}
 		e.setFinder(d.FInfo, d.FXInfo)
 		e.Path, issues = v.pathFor(parents, d.ParentID, d.Name, d.CNID, issues)
@@ -747,12 +853,22 @@ func (v *Volume) List() ([]Entry, []CatalogIssue, error) {
 		e := Entry{
 			Name: f.Name, CNID: f.CNID, ParentID: f.ParentID,
 			Created: f.Created, Modified: f.Modified, Backup: f.Backup,
-			DataExtents: f.DataExtents, DataSize: int64(f.DataSize),
-			RsrcExtents: f.RsrcExtents, RsrcSize: int64(f.RsrcSize),
+			DataExtents: f.DataExtents, DataSize: f.DataSize,
+			RsrcExtents: f.RsrcExtents, RsrcSize: f.RsrcSize,
+			Permissions: f.Permissions,
 		}
 		e.setFinder(f.FInfo, f.FXInfo)
+		if f.Permissions.OwnerFlags&ownerFlagCompressed != 0 && f.DataSize == 0 {
+			e.Err = ErrCompressed
+		}
+		// A folder alias has the same codes, and only the flag tells them apart.
+		e.IsDirLink = f.Flags&flagHasLinkChain != 0 && string(e.Type[:]) == "fdrp" && string(e.Creator[:]) == "MACS"
 		e.Path, issues = v.pathFor(parents, f.ParentID, f.Name, f.CNID, issues)
 		entries = append(entries, e)
+	}
+
+	if v.Header != nil {
+		entries, issues = resolveLinks(entries, issues)
 	}
 
 	// Shallower first, then by path, so a directory is delivered before what is
@@ -775,12 +891,14 @@ func (v *Volume) pathFor(parents map[uint32]catalogParent, parentID uint32, name
 	if err != nil {
 		issues = append(issues, CatalogIssue{
 			CNID: cnid,
-			Path: strings.Join(path, "/"),
+			Path: joinIssuePath(path),
 			Err:  fmt.Errorf("hfs: path for %q: %w", name, err),
 		})
 	}
 	return path, issues
 }
+
+func joinIssuePath(path []string) string { return strings.Join(path, "/") }
 
 // buildPath walks up the parent chain from parentID, prepending folder names.
 //
@@ -882,6 +1000,9 @@ type BTreeHeader struct {
 	Reserved2      [64]byte
 }
 
+// btreeDescriptorSize is the size of BTreeDescriptor on disk.
+const btreeDescriptorSize = 14
+
 type BTreeDescriptor struct {
 	// NextNode and PrevNode link the nodes at this level; 0 means no sibling.
 	NextNode uint32
@@ -937,9 +1058,9 @@ type MDB struct {
 	EmbeddedVolumeSignature        uint16
 	EmbeddedVolumeExtentDescriptor uint32
 	ExtentsFileSize                uint32
-	ExtentsRecord                  ExtentsRecord
+	ExtentsRecord                  ShortExtents
 	CatalogSize                    uint32
-	CatalogFileExtentsRecord       ExtentsRecord
+	CatalogFileExtentsRecord       ShortExtents
 }
 
 type FinderInfo struct {
@@ -952,11 +1073,27 @@ type FinderInfo struct {
 	UniqueVolumeID             uint64
 }
 
-type ExtentsRecord [3]Extent
+// ExtentsRecord is the extents a catalog or extents overflow record holds. HFS+
+// has room for eight and HFS uses the first three. An empty extent ends it.
+type ExtentsRecord [8]Extent
 
-// Extent is one HFS extent: a run of contiguous allocation blocks.
+// Extent is a run of contiguous allocation blocks.
 type Extent struct {
-	StartBlock uint16
-	// BlockCount is the extent length in allocation blocks.
-	BlockCount uint16
+	StartBlock, BlockCount uint32
+}
+
+// ShortExtents is an extents record as HFS stores it.
+type ShortExtents [3]ShortExtent
+
+// ShortExtent is one extent as HFS stores it.
+type ShortExtent struct {
+	StartBlock, BlockCount uint16
+}
+
+func (s ShortExtents) wide() ExtentsRecord {
+	var out ExtentsRecord
+	for i, e := range s {
+		out[i] = Extent{StartBlock: uint32(e.StartBlock), BlockCount: uint32(e.BlockCount)}
+	}
+	return out
 }

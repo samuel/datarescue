@@ -3,7 +3,7 @@
 A Go toolkit for extracting files from damaged disk images and optical media. It
 combines the block-level recovery map produced by
 [GNU ddrescue](https://www.gnu.org/software/ddrescue/) with filesystem parsers
-for FAT12/16/32, ext2/ext3, ISO 9660 and Apple HFS to read files off partially
+for FAT12/16/32, ext2/ext3/ext4, ISO 9660, UDF and Apple HFS and HFS+ to read files off partially
 recovered media — and, where the medium is still in the drive, rips it first.
 
 ## How it works
@@ -59,8 +59,10 @@ them may change, and the Go packages are not yet a stable library API.
 
 How well each format has been exercised differs:
 
-- **FAT, ext2/ext3, ISO 9660 and HFS** are tested against committed images,
-  real and generated, including deliberately damaged ones.
+- **FAT, ext2/ext3/ext4, ISO 9660, UDF, HFS and HFS+** are tested against committed
+  images, real and generated, including deliberately damaged ones. The UDF
+  layouts for CD-R (virtual partitions) and CD-RW (sparable ones) are tested on
+  altered images, since no writer for them was at hand.
 - **1-Step and MS Backup** were worked out from real archives that cannot be
   committed because of what they hold. The committed tests use synthetic
   archives built to the same layout; `DATARESCUE_1STEP_DIR` and
@@ -72,12 +74,13 @@ How well each format has been exercised differs:
 What is not supported:
 
 - Writing to any filesystem. Everything is read-only.
-- ext4 extent trees, 64-bit block numbers and inline data. A volume using them
-  is refused rather than misread.
-- HFS+. An HFS wrapper around an HFS+ volume is refused with the offset of the
-  volume inside it.
-- NTFS, exFAT and GPT partition tables. A GPT disk's protective MBR yields no
-  partitions; `-offset` can still point `fstool` at a FAT or ext2 volume on it.
+- ext4 volumes with encryption. One is named and refused rather than misread.
+- The ext3 and ext4 journal. A volume that was not unmounted cleanly is read as
+  it is, without the changes still waiting there.
+- UDF named streams, and UDF volumes that span discs.
+- Files HFS+ stores compressed. They are listed with no size, and reading one
+  is an error.
+- NTFS, exFAT and APFS.
 - Compressed images. Decompress a `.gz`, `.xz`, `.bz2`, `.zst`, `.7z` or `.zip`
   first; the tools recognize one and say so.
 - Reading a drive on Windows. `disctool` works on Linux and macOS only; the
@@ -93,13 +96,15 @@ What is not supported:
 |---------|-------------|
 | `ddrescue` | Wraps a disk image + `.map` file; propagates read errors for unrecovered blocks |
 | `mbr` | Parses the Master Boot Record partition table |
+| `gpt` | Parses the GUID partition table, from either of its two copies |
 | `apm` | Parses the Apple partition map an Apple-formatted disk carries instead |
 | `fat` | FAT12/FAT16/FAT32 filesystem parser; supports VFAT long filenames |
-| `extfs` | ext2/ext3 filesystem parser; read-only, recovery-focused with superblock fallback and partial-read tolerance |
-| `hfs` | Apple HFS filesystem parser: both forks, Finder type and creator, and the spare master directory block |
+| `extfs` | ext2/ext3/ext4 filesystem parser; read-only, recovery-focused with superblock fallback and partial-read tolerance |
+| `hfs` | Apple HFS, HFS+ and HFSX filesystem parser: both forks, Finder type and creator, and the spare master directory block |
 | `img86f` | 86Box `.86f` floppy image format reader; decodes MFM tracks at any bit alignment and across the index hole (FM, M2FM and GCR are rejected) |
 | `cuebin` | CUE/BIN disc image parsing, extraction, and structural verification |
 | `iso` | ISO 9660 reader (Joliet and Rock Ridge) and image writer |
+| `udf` | UDF 1.02 to 2.50 reader: DVDs, packet-written CDs and disks |
 | `cdrom` | CD/DVD device access on Linux and macOS: table of contents, cooked and raw sector reads |
 | `diskimage` | Locates the filesystem inside an image, from a path or an `io.ReaderAt`: explicit offset, named partition, auto-detection, or 86F geometry |
 | `onestep` | Iomega 1-Step Backup archive reader: multi-disk sets, raw deflate chunks, per-chunk checksum verification where the writer recorded one |
@@ -259,16 +264,16 @@ contents — was lost, are reported as unrecoverable instead of being filled wit
 zeros that would claim more than anyone knows.
 
 Each file's recorded modification time is restored where the medium kept one,
-which `-times=false` disables. An ISO 9660 entry has none: the reader does not
-parse the directory record's date and Rock Ridge `TF` is not among the tags it
-handles.
+which `-times=false` disables. On ISO 9660 that is the Rock Ridge date where
+there is one, and otherwise the date in the directory record.
 
 ### When the start of a volume is lost
 
 A volume whose first header is lost is opened from the second copy, where the
-format has one: a backup superblock on ext2/ext3, the spare master directory
+format has one: a backup superblock on ext2, ext3 and ext4, the spare master directory
 block on HFS, the backup boot sector on FAT32, the Joliet descriptor on
-ISO 9660. The tool says so, and `verify` and `extract` exit 1. Such a copy can be
+ISO 9660, the reserve descriptors and the mirror of the metadata file on UDF. The
+tool says so, and `verify` and `extract` exit 1. Such a copy can be
 left over from a filesystem that was since replaced, so a volume with its first
 header intact, anywhere on the disk, is preferred. `-fs`, `-offset` and
 `-partition` choose another.
@@ -394,19 +399,27 @@ fstool <info|ls|cat|extract|verify|orphans> [flags] <image-file> [path-in-image 
  ext only:
   -unallocated        orphans, extract -orphans: include inodes marked free
  iso only:
-  -names string       names to use: joliet, rockridge or iso (8.3); default is the best the disc has
+  -names string       names to use: joliet, rockridge, enhanced or iso (8.3); default is the best the disc has
   -sector-size int    bytes per sector: 2048 (cooked), 2352 (raw) or 2336
                      (Mode 2 without its header); 0 probes them all
  hfs only:
   -tz string          the zone the disk's clock was set to, for its timestamps
 ```
 
-Detection tries ISO 9660, then HFS, then ext2, then FAT, at offset 0 and then
-at each partition the image's table lists. The order is by how specific a
+Detection tries UDF, then ISO 9660, HFS, ext2 and FAT, at offset 0 and then at
+each partition the image's table lists. UDF is first because a disc that also has
+an ISO 9660 tree holds the same files in both, and the UDF one has their full
+names and sizes; `-fs iso` reads the other. The rest are in order of how specific a
 format's own evidence is, and FAT is last because it accepts the loosest thing
 — a boot sector with a plausible parameter block. A hybrid disc carrying both
-an ISO 9660 and an HFS volume therefore reports as ISO; `-fs hfs` reaches the
-other half.
+an ISO 9660 and an HFS volume therefore opens as ISO. `info` names every other
+filesystem in the image, with the flags that open it:
+
+```
+Filesystem:  ISO 9660
+Located:     offset 0
+Also holds:  HFS at Apple partition 3 (HFS, "mac"); use -fs hfs
+```
 
 A flag that belongs to another format is refused as a mistake on the command
 line, however late it is noticed, and so is `orphans` against a volume that
@@ -458,12 +471,12 @@ PC.
 A FAT32 volume whose boot sector is lost opens from the backup in sector 6.
 FAT12 and FAT16 keep no backup.
 
-#### ext2 and ext3
+#### ext2, ext3 and ext4
 
 Optimized for recovery rather than for mounting: nothing is replayed from the
 journal, and every size and index taken off the disk is bounded before it is
 used. A superblock that will not read, and any group descriptor that will not
-read or names blocks outside its group, is taken from the backup copies, which sit at the sparse-super groups — 1, 3, 5, 7, 9, 25, 27
+read or names blocks it cannot have, is taken from the backup copies, which sit at the sparse-super groups — 1, 3, 5, 7, 9, 25, 27
 and so on. A backup is accepted only when its own fields agree with the
 geometry and the group that located it and the root directory is where it says,
 so a copy left by an older filesystem is not mistaken for this one's; `info` says
@@ -485,8 +498,24 @@ The files whose names were lost are still in the inode table. `orphans` lists
 every inode in use that no directory names, and `extract -orphans` writes them as
 `inode-NNNNNNNN.bin`; an orphaned directory becomes `inode-NNNNNNNN/` with its
 files under their own names. `-unallocated` adds inodes marked free, which finds
-deleted files on ext2 when their blocks have not been reused. ext3 clears a
+deleted files on ext2 when their blocks have not been reused. ext3 and ext4 clear a
 deleted file's block addresses, so there it finds nothing.
+
+On ext4 a file's addresses are in a tree of extents. A lost node of the tree is a
+hole as exact as a lost indirect block, except for the root: that is in the inode,
+and with it damaged nothing says where any of the file is. ext4 volumes usually
+have checksums on their metadata, and these are used: a superblock or group
+descriptor that does not match is replaced by its backup, a tree node or bitmap
+that does not match counts as lost, and an inode or directory block that does not
+match is reported and still read.
+
+#### UDF
+
+Reads UDF 1.02 to 2.50 with a sector size of 512 to 4096 bytes, in a cooked or a
+raw image, including the layouts used on CD-R and CD-RW. Every structure has a
+checksum, so one that was damaged without a read error is recognized too. A lost
+sector of a directory costs the names in it and none after it. A file whose own
+entry is lost is listed by name, with no size, and cannot be read.
 
 #### ISO 9660
 
@@ -494,10 +523,11 @@ Joliet and Rock Ridge names are applied where the disc carries them, falling
 back to 8.3 names where it does not. Rock Ridge names are preferred, but a disc
 whose Rock Ridge records carry attributes and no names (as `hdiutil makehybrid`
 writes) is listed with its Joliet names and the Rock Ridge permissions and
-dates; `info` says which names are in use and `-names` picks others. A disc whose
-Joliet root directory will not read is listed from its primary tree. A plain name with no extension
-loses the separator the format stores with it, so `README.;1` is listed as
-`README`.
+dates; `info` says which names are in use and `-names` picks others. The long
+names of ISO 9660:1999 are used on a disc with neither. A disc whose Joliet root
+directory will not read is listed from its primary tree. A plain name with no
+extension loses the separator the format stores with it, so `README.;1` is
+listed as `README`.
 Each entry's date is the Rock Ridge modification time where there is one and
 the directory record's recording date otherwise, and `extract -times` applies
 it. Rock Ridge permissions appear in `ls -l`, and a Rock Ridge device node, pipe
@@ -536,11 +566,20 @@ choose.
 
 #### Apple HFS
 
-Reads "Mac OS Standard" volumes, in a raw image or in an MBR or Apple
-partition map. An HFS wrapper around an HFS+ volume is refused with the offset
-and length of the volume inside it, rather than opened as the almost-empty
-volume it looks like from outside — "this disk is empty" is the worst wrong
-answer a recovery tool can give.
+Reads HFS ("Mac OS Standard"), HFS+ ("Mac OS Extended") and HFSX volumes, in a
+raw image or in an MBR or Apple partition map. An HFS volume that only wraps an
+HFS+ one is opened as the volume inside it.
+
+On HFS+:
+
+- A hard link is listed with the contents of the file it refers to, and the
+  hidden folders Mac OS keeps those files in are listed only when they hold a
+  file no link refers to. A hard link to a folder is skipped.
+- Names are written as the volume stores them, which is with accents as separate
+  characters. A path given on the command line has to match, so copy it from a
+  listing.
+- A journal is not replayed. A volume that was not unmounted cleanly is reported,
+  since its last changes may be missing.
 
 A catalog or extents overflow file whose header or leaf chain is damaged is
 searched node by node, so a lost node costs its own records and none of the rest.
@@ -609,7 +648,8 @@ becoming three directories.
 
 HFS records timestamps as local wall-clock seconds and no zone, so they are
 read as UTC: deterministic, and stated rather than guessed. If you know the
-time zone a disk was written in, `-tz` sets it.
+time zone a disk was written in, `-tz` sets it. HFS+ records UTC, and `-tz` does
+not change it.
 
 ### disctool
 
@@ -720,7 +760,7 @@ Checks performed:
 - **MSF sequence** — the embedded MSF address must increment by one frame per sector, judged against the position most of the track's sectors agree on
 - **EDC** — the CRC-32/CD checksum each Mode 1 and CD-ROM XA (Mode 2 Form 1 and Form 2) sector stores; the sector's own header decides which it is. Form 2 may leave it out, and Mode 2 without subheaders has none
 - **ddrescue overlay** — cross-references each sector against the map; flags any mismatch between EDC failures and map status. Sync and MSF are checked only where the map says the bytes were recovered
-- **Filesystem traversal** — detects ISO 9660 or Apple HFS/APM and maps each file to the sectors it occupies, however fragmented; reports affected files, and what lies past the end of a `.bin` that was cut short
+- **Filesystem traversal** — finds every UDF, ISO 9660 and Apple HFS or HFS+ volume on the disc and maps each file to the sectors it occupies, however fragmented; reports affected files, and what lies past the end of a `.bin` that was cut short
 - **Audio analysis** — for audio tracks: duration, bad-sector coverage, silence runs, repeated-sector detection, and how many sectors would not read at all (which are neither hashed nor counted as silence). Silent sectors do not count as repeated ones
 
 Exit codes are the shared ones above: `0` clean, `1` for anything the disc

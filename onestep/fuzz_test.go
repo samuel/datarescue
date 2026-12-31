@@ -3,6 +3,7 @@ package onestep_test
 import (
 	"bytes"
 	"io"
+	"strings"
 	"testing"
 
 	"samuelks.com/datarescue/ddrescue"
@@ -50,7 +51,11 @@ func FuzzArchive(f *testing.F) {
 		_ = a.Sessions()
 		_ = a.Selections()
 		_ = a.Disks()
-		_ = a.Diagnostics()
+		for _, d := range a.Diagnostics() {
+			if strings.Contains(d.String(), "chunks hold -") {
+				t.Fatalf("a chunk of unknown size is reported as a length: %s", d)
+			}
+		}
 
 		for _, m := range a.Members() {
 			// A member's declared size cannot make this read the whole file.
@@ -75,14 +80,18 @@ func FuzzArchive(f *testing.F) {
 			// File.Size is reported as a diagnostic, not corrected here.
 			var want int64
 			for _, c := range f.Chunks {
-				want += c.OrigSize
+				want += max(c.OrigSize, 0) // -1 is a lost chunk of unknown size
 			}
 			r := a.OpenFile(f)
 			n, err := io.Copy(io.Discard, io.LimitReader(r, 1<<20))
 			if err == nil && n > want && n < 1<<20 {
 				t.Fatalf("%s delivered %d bytes, more than the %d its chunks record", f.Path, n, want)
 			}
-			_ = r.Errors()
+			for _, err := range r.Errors() {
+				if strings.Contains(err.Error(), "holds -") {
+					t.Fatalf("%s: a chunk of unknown size is reported as a length: %v", f.Path, err)
+				}
+			}
 			if !filled {
 				fillOne(t, a, f)
 				filled = true

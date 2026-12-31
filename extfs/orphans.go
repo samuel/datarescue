@@ -1,6 +1,9 @@
 package extfs
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // firstFileInode is the first inode number an ordinary file can have. Those
 // below it are reserved for the root directory, the journal and the like.
@@ -27,7 +30,8 @@ func (fs *FS) WalkOrphans(includeFree bool, fn WalkFunc) ([]WalkIssue, error) {
 	var order []uint32
 	found, err := fs.WalkInodes(includeFree, func(num uint32, ino *Inode) error {
 		_, ok := reached[num]
-		if ok || num < firstFileInode || ino.fileType() == FileTypeUnknown || ino.Size == 0 {
+		if ok || num < firstFileInode || slices.Contains(fs.sb.hidden[:], num) || ino.Flags&InodeFlagEAInode != 0 ||
+			ino.fileType() == FileTypeUnknown || ino.Size == 0 {
 			return nil
 		}
 		w.inodes[num] = ino

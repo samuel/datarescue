@@ -22,7 +22,7 @@ func TestExtentPastTheVolumeIsNotRead(t *testing.T) {
 	bs := v.blockBytes()
 	// The last block of the volume and two it does not have.
 	ref := ForkRef{CNID: 9999, Size: 3 * bs}
-	ref.Extents[0] = Extent{StartBlock: v.MDB.AllocationBlocks - 1, BlockCount: 3}
+	ref.Extents[0] = Extent{StartBlock: v.Blocks() - 1, BlockCount: 3}
 
 	ranges, err := v.ForkRanges(ref)
 	if err != nil {

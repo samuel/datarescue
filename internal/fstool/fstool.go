@@ -79,6 +79,9 @@ const (
 	Spare
 	// Damaged means the bytes needed to decide were never recovered.
 	Damaged
+	// Unsupported means the driver knows what is here and cannot read it: a
+	// later relative of its own format.
+	Unsupported
 )
 
 // Verdict is what one probe of one offset came to.
@@ -88,7 +91,7 @@ type Verdict struct {
 	// sector size an ISO image turned out to have. It rides on the verdict
 	// rather than on the driver so the driver stays stateless.
 	Hint any
-	// Err says why, for Damaged. It is reported verbatim, so a sentinel like
+	// Err says why, for Damaged, and what was found, for Unsupported. It is reported verbatim, so a sentinel like
 	// iso.ErrPVDUnrecovered still reaches the operator even when detection found
 	// no filesystem.
 	Err error
@@ -104,6 +107,10 @@ func RecognizedBySpare(hint any) Verdict { return Verdict{Kind: Spare, Hint: hin
 // Unrecovered is the verdict of a driver that could not decide, because the
 // bytes it needed were never recovered.
 func Unrecovered(err error) Verdict { return Verdict{Kind: Damaged, Err: err} }
+
+// NotSupported is the verdict of a driver that can name what is at the offset
+// and not read it. err says what it is.
+func NotSupported(err error) Verdict { return Verdict{Kind: Unsupported, Err: err} }
 
 // Rejected is the verdict of a driver that reads some other format.
 func Rejected() Verdict { return Verdict{Kind: No} }

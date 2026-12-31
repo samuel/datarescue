@@ -49,8 +49,8 @@ type CatalogFile struct {
 	BackupDate          uint32
 	FinderInfoExt       [16]byte
 	ClumpSize           uint16
-	DataExtents         ExtentsRecord
-	RsrcExtents         ExtentsRecord
+	DataExtents         ShortExtents
+	RsrcExtents         ShortExtents
 	Reserved            uint32
 }
 

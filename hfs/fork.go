@@ -26,7 +26,7 @@ const (
 	CatalogFileID uint32 = 4
 )
 
-// fork is a file's extent list: the three extents held in its catalog record
+// fork is a file's extent list: the extents held in its catalog record
 // plus any further extents recorded in the extents overflow file.
 type fork struct {
 	v   *Volume
@@ -68,9 +68,6 @@ const (
 	forkSizeAbsurd
 )
 
-// blockBytes returns the volume's allocation block size in bytes.
-func (v *Volume) blockBytes() int64 { return int64(v.MDB.AllocationBlockSize) }
-
 // ImageRange is a contiguous run of a fork's bytes and where they live in the
 // image. ImageOffset is an offset into the reader the volume was opened over,
 // so it can be handed straight to a rescue map.
@@ -103,7 +100,7 @@ type ForkReadError struct {
 	// different questions: the first says how much of the file is at risk, the
 	// second says what to re-read from the medium.
 	Extent     int
-	Block      uint16
+	Block      uint32
 	FileOffset int64
 	N          int
 	Err        error
@@ -174,7 +171,7 @@ var errExtentOutside = errors.New("the extent names allocation blocks past the e
 
 // blocksInside is how many of an extent's blocks the volume has.
 func (v *Volume) blocksInside(ext Extent) int64 {
-	return min(max(int64(v.MDB.AllocationBlocks)-int64(ext.StartBlock), 0), int64(ext.BlockCount))
+	return min(max(int64(v.Blocks())-int64(ext.StartBlock), 0), int64(ext.BlockCount))
 }
 
 // readAt reads from the fork at a byte offset, walking its extents. The two
@@ -188,7 +185,7 @@ func (f *fork) readAt(p []byte, off int64) (int, error) {
 	remaining := off
 	blockSize := f.v.blockBytes()
 	if blockSize <= 0 {
-		return 0, fmt.Errorf("hfs: volume has an allocation block size of %d", f.v.MDB.AllocationBlockSize)
+		return 0, fmt.Errorf("hfs: volume has an allocation block size of %d", blockSize)
 	}
 	for _, ext := range f.extents {
 		if ext.BlockCount == 0 {
@@ -308,7 +305,7 @@ func (v *Volume) OpenFork(ref ForkRef) (*ForkReader, error) {
 // cover.
 func (v *Volume) openFork(ref ForkRef) (*fork, error) {
 	if v.blockBytes() <= 0 {
-		return nil, fmt.Errorf("hfs: volume has an allocation block size of %d", v.MDB.AllocationBlockSize)
+		return nil, fmt.Errorf("hfs: volume has an allocation block size of %d", v.blockBytes())
 	}
 	extents, truncated, err := v.forkExtents(ref.CNID, ref.Type, ref.Extents)
 	if err != nil {
@@ -331,7 +328,7 @@ func (v *Volume) classifyTail(f *fork, ref ForkRef, truncated bool) forkTail {
 	if covered >= f.size {
 		return forkComplete
 	}
-	volumeBytes := int64(v.MDB.AllocationBlocks) * v.blockBytes()
+	volumeBytes := v.Bytes()
 	switch {
 	case f.size > volumeBytes:
 		v.diag(DiagForkSizeAbsurd, ref.CNID,
@@ -464,18 +461,28 @@ func (r *ForkReader) readTail(p []byte) (int, error) {
 
 // blockAt is the allocation block a position within a range falls in, for the
 // error message: it is what an operator re-reads from the medium.
-func (r *ForkReader) blockAt(rng ImageRange, within int64) uint16 {
-	blockSize := r.v.blockBytes()
+func (r *ForkReader) blockAt(rng ImageRange, within int64) uint32 {
+	return r.v.blockOf(rng.ImageOffset + within)
+}
+
+// blockOf is the allocation block holding an image offset, the inverse of
+// AllocBlockOffset.
+func (v *Volume) blockOf(off int64) uint32 {
+	blockSize := v.blockBytes()
 	if blockSize <= 0 {
 		return 0
 	}
-	base := (rng.ImageOffset - r.v.base - int64(r.v.MDB.AllocationStartBlock)*logicalBlockSize) / blockSize
-	//nolint:gosec // the sum is bounded by the volume's uint16 block count
-	return uint16(base + within/blockSize)
+	return uint32((off - v.base - v.blockStart()) / blockSize) //nolint:gosec // bounded by the volume's uint32 block count
 }
 
 // OpenFile returns a reader over a file's data fork.
-func (v *Volume) OpenFile(e Entry) (*ForkReader, error) { return v.OpenFork(e.DataFork()) }
+// A file whose data fork is not its contents fails with the reason.
+func (v *Volume) OpenFile(e Entry) (*ForkReader, error) {
+	if e.Err != nil {
+		return nil, e.Err
+	}
+	return v.OpenFork(e.DataFork())
+}
 
 // OpenResourceFork returns a reader over a file's resource fork.
 //
@@ -485,7 +492,7 @@ func (v *Volume) OpenFile(e Entry) (*ForkReader, error) { return v.OpenFork(e.Da
 // loses most of the disk.
 func (v *Volume) OpenResourceFork(e Entry) (*ForkReader, error) { return v.OpenFork(e.ResourceFork()) }
 
-// forkExtents returns a fork's full extent list: the record's own three extents
+// forkExtents returns a fork's full extent list: the record's own extents
 // followed by any continuation records from the extents overflow file. It also
 // reports whether the overflow file itself did not parse in full, which decides
 // whether a short fork's hole is measurable or must latch.
@@ -493,7 +500,7 @@ func (v *Volume) OpenResourceFork(e Entry) (*ForkReader, error) { return v.OpenF
 // The chain is bounded by the volume's own block count. Each continuation is
 // keyed by the running total of blocks, and both that total and the counts it
 // sums come off the disc: a set of records whose counts wrap the sum back to a
-// key already visited walks the same records forever, appending three extents
+// key already visited walks the same records forever, appending more extents
 // each time.
 func (v *Volume) forkExtents(cnid uint32, forkType byte, rec ExtentsRecord) ([]Extent, bool, error) {
 	extents := make([]Extent, 0, len(rec))
@@ -518,9 +525,9 @@ func (v *Volume) forkExtents(cnid uint32, forkType byte, rec ExtentsRecord) ([]E
 		return extents, true, nil
 	}
 	// A fork cannot span more blocks than the volume has.
-	limit := int64(v.MDB.AllocationBlocks)
+	limit := int64(v.Blocks())
 	for blocks < limit {
-		//nolint:gosec // blocks is bounded by AllocationBlocks, itself a uint16
+		//nolint:gosec // blocks is bounded by the block count, itself a uint32
 		more, ok := overflow[extentKey{forkType: forkType, cnid: cnid, startBlock: uint32(blocks)}]
 		if !ok {
 			break

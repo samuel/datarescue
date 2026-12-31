@@ -375,3 +375,47 @@ func TestSidecarRecordsTheVolumesOwnNameWhenTheWrittenOneDiffers(t *testing.T) {
 		t.Errorf("RealName = %q; want the volume's own name", got)
 	}
 }
+
+// plusVolume opens an HFS+ or HFSX fixture through detection.
+func plusVolume(t *testing.T, name string) fstool.Volume {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "plus.img")
+	if err := os.WriteFile(path, testfixture.Bytes(t, "../../../hfs/testdata/"+name), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, vol := open(t, path)
+	return vol
+}
+
+func TestHFSPlusVolume(t *testing.T) {
+	for _, tc := range []struct{ image, format string }{
+		{"hfsplus.img.gz", "HFS+\n"},
+		{"hfsx.img.gz", "HFSX, case-sensitive\n"},
+	} {
+		vol := plusVolume(t, tc.image)
+		var info strings.Builder
+		if err := vol.Info(&info); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(info.String(), tc.format) {
+			t.Errorf("info does not say %q:\n%s", tc.format, &info)
+		}
+		got := make(map[string]fstool.Entry)
+		diags, err := vol.Walk(func(e fstool.Entry) error {
+			got[e.Path] = e
+			return nil
+		})
+		if err != nil || len(diags) != 0 {
+			t.Fatalf("Walk = %v, %v", diags, err)
+		}
+		if e := got["link"]; e.Symlink != "dir/sub/inner.txt" || e.Mode != "lrwxr-xr-x" {
+			t.Errorf("link = %+v", e)
+		}
+		if e := got["hard link"]; e.Size != 5000 || e.Mode != "-rw-r--r--" {
+			t.Errorf("hard link = %+v", e)
+		}
+		if _, ok := got["10:20:99 Budget"]; !ok {
+			t.Error("a slash in a name is not shown as a colon")
+		}
+	}
+}

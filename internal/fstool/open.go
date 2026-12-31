@@ -27,10 +27,12 @@ type prober struct {
 	// damaged is every driver that reported the bytes it needed were never
 	// recovered, kept so a detection that finds nothing can say why rather than
 	// "no filesystem found".
-	damaged []probeDamage
+	damaged []probeFailure
+	// unsupported is every volume a driver could name and not read.
+	unsupported []probeFailure
 }
 
-type probeDamage struct {
+type probeFailure struct {
 	driver Driver
 	off    int64
 	err    error
@@ -51,7 +53,9 @@ func (p *prober) accept(r io.ReadSeeker, off, size int64) diskimage.Match {
 				p.hit, p.hint = d, v.Hint
 			}
 		case Damaged:
-			p.damaged = append(p.damaged, probeDamage{driver: d, off: off, err: v.Err})
+			p.damaged = append(p.damaged, probeFailure{driver: d, off: off, err: v.Err})
+		case Unsupported:
+			p.unsupported = append(p.unsupported, probeFailure{driver: d, off: off, err: v.Err})
 		case No:
 		}
 	}
@@ -60,6 +64,42 @@ func (p *prober) accept(r io.ReadSeeker, off, size int64) diskimage.Match {
 	}
 	return diskimage.NoMatch
 }
+
+// explain is the error for a detection that found no volume to open, saying
+// more than cause where a probe learned more, or nil. What the image is known to
+// hold outranks what could not be read: a probe that failed for want of a
+// structure the format never had says nothing about the medium.
+func (p *prober) explain(path string, cause error) error {
+	if err := unsupportedWii(path, cause); err != nil {
+		return err
+	}
+	if len(p.unsupported) > 0 {
+		u := p.unsupported[0]
+		return &unsupportedError{path: path, off: u.off, what: u.err, cause: cause}
+	}
+	if len(p.damaged) > 0 {
+		return p.undecided(path, cause)
+	}
+	return nil
+}
+
+// unsupportedError reports a volume that was recognized and cannot be read. The
+// cause is kept so a caller can still reach the diskimage.NotFoundError and the
+// rescue map in it.
+type unsupportedError struct {
+	path        string
+	off         int64
+	what, cause error
+}
+
+func (e *unsupportedError) Error() string {
+	if e.off > 0 {
+		return fmt.Sprintf("%s: at byte %d: %s", e.path, e.off, e.what)
+	}
+	return fmt.Sprintf("%s: %s", e.path, e.what)
+}
+
+func (e *unsupportedError) Unwrap() []error { return []error{e.what, e.cause} }
 
 // undecided is the error for a detection that failed where a driver could not
 // read what it needed. The map explains why the filesystem could not be
@@ -99,13 +139,8 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 		}
 		im, err := diskimage.Open(path, opts)
 		if err != nil {
-			// A Wii disc is not a missing ISO, FAT or ext2 volume. Say what it
-			// is before repeating diskimage's generic answer.
-			if werr := unsupportedWii(path, err); werr != nil {
-				return d, nil, nil, werr
-			}
-			if len(p.damaged) > 0 {
-				return d, nil, nil, p.undecided(path, err)
+			if perr := p.explain(path, err); perr != nil {
+				return d, nil, nil, perr
 			}
 			if errors.Is(err, diskimage.ErrNotFound) {
 				// -fs specified the format, so say that this image does not
@@ -128,16 +163,8 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 	}
 	im, err := diskimage.Open(path, opts)
 	if err != nil {
-		// Check for a Wii disc which isn't supported. This provides
-		// a clearer error.
-		if werr := unsupportedWii(path, err); werr != nil {
-			return nil, nil, nil, werr
-		}
-		// A driver that could not decide outranks "found nothing": the bytes
-		// it needed are gone, and saying no filesystem is here would be a
-		// different and much worse claim.
-		if len(p.damaged) > 0 {
-			return nil, nil, nil, p.undecided(path, err)
+		if perr := p.explain(path, err); perr != nil {
+			return nil, nil, nil, perr
 		}
 		// No driver claimed any offset diskimage offered. That is the probe's
 		// answer, not diskimage's, so say what the operator can do about it and
@@ -151,10 +178,9 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 	// identified the format yet. Ask the drivers about the given offset.
 	if p.hit == nil && p.accept(im.Reader, im.Offset, im.Size-im.Offset) == diskimage.NoMatch {
 		source := im.Source
-		// Nothing at the offset the operator named. The image itself may still
-		// be a Wii disc, which is a more useful answer than "no volume here".
-		// The synthesized NotFoundError keeps the map reachable, as the same
-		// failure from diskimage.Open would.
+		// Nothing at the offset the operator named. The synthesized
+		// NotFoundError keeps the map reachable, as the same failure from
+		// diskimage.Open would.
 		cause := &diskimage.NotFoundError{
 			MapPath: im.MapPath,
 			Blocks:  im.Blocks,
@@ -163,11 +189,8 @@ func Detect(path string, cf *CommonFlags, drivers []Driver) (Driver, *diskimage.
 			Err:     fmt.Errorf("%w: no filesystem at %s", diskimage.ErrNotFound, source),
 		}
 		im.Close() //nolint:errcheck // read-only
-		if werr := unsupportedWii(path, cause); werr != nil {
-			return nil, nil, nil, werr
-		}
-		if len(p.damaged) > 0 {
-			return nil, nil, nil, p.undecided(path, cause)
+		if perr := p.explain(path, cause); perr != nil {
+			return nil, nil, nil, perr
 		}
 		return nil, nil, nil, fmt.Errorf("%s: no %s volume at %s; %s",
 			path, orList(driverNames(drivers)), source, hint(drivers))
@@ -252,6 +275,10 @@ type Context struct {
 	// Opening is what the volume noticed while it was opened. A command that
 	// judges the medium counts it with its own findings.
 	Opening []Diagnostic
+
+	// drivers and common are what the volume was detected with.
+	drivers []Driver
+	common  *CommonFlags
 }
 
 // printOpening writes what opening the volume noticed to stderr, for a command
@@ -353,6 +380,7 @@ func Dispatch(tool string, cmd Command, drivers func() []Driver) func([]string) 
 		c := &Context{
 			Driver: drv, Volume: vol, Image: im, Path: path,
 			Args: fset.Args()[1:], Flags: fset, Tool: tool, Command: cmd.Name,
+			drivers: ds, common: &cf,
 		}
 		// Drained here rather than at the first read: Diagnostics clears the
 		// list, and one left pending would be reported against whichever file

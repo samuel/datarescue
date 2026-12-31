@@ -166,6 +166,21 @@ func writeEntry(dst []byte, p Partition, declared, start, count uint32) {
 	binary.BigEndian.PutUint32(dst[88:92], p.Status)
 }
 
+// Hybrid builds a disc that a PC reads through the ISO 9660 image and a Mac
+// through the HFS volume, whose Apple partition map sits in the ISO's system
+// area. The result is a whole number of 2048-byte sectors.
+func Hybrid(isoImage, volume []byte) []byte {
+	const systemArea = 16 * 2048
+	img, _ := Build(Options{},
+		Partition{Name: "iso", Type: "Apple_Free", Data: make([]byte, len(isoImage))},
+		Partition{Name: "mac", Type: "Apple_HFS", Data: volume})
+	copy(img[systemArea:], isoImage[systemArea:])
+	if n := len(img) % 2048; n != 0 {
+		img = append(img, make([]byte, 2048-n)...)
+	}
+	return img
+}
+
 // DamageRange marks byte ranges of the image unrecovered and returns the map
 // text saying so. The damaged bytes are overwritten with a recognizable
 // non-zero pattern, so a tool that ignored the map hands back 0xDB where one

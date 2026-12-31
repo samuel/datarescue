@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"samuelks.com/datarescue/internal/testapm"
 	"samuelks.com/datarescue/internal/testfat"
 	"samuelks.com/datarescue/internal/testfixture"
+	"samuelks.com/datarescue/internal/testiso"
 	"samuelks.com/datarescue/internal/testout"
 )
 
@@ -177,4 +179,46 @@ func TestISOOpensFromItsJolietDescriptor(t *testing.T) {
 	path := saveImage(t, img)
 	writeHoleMap(t, path, int64(len(img)), 16*2048, 2048)
 	expectAt(t, path, "offset 0", "Joliet", subcmd.ExitDegraded)
+}
+
+// A hybrid disc opens as one filesystem, and info names the others with the
+// flags that open them.
+func TestInfoListsEveryFilesystem(t *testing.T) {
+	path := saveImage(t, testapm.Hybrid(testiso.Build(), hfsVolume(t)))
+	info := func(flags ...string) string {
+		t.Helper()
+		var code int
+		out := testout.CaptureStdout(t, func() { code = run("info", append(flags, path)...) })
+		if code != subcmd.ExitOK {
+			t.Fatalf("info %v = %d", flags, code)
+		}
+		return out
+	}
+	if out := info(); !strings.Contains(out, "Filesystem:  ISO 9660") || !strings.Contains(out, "; use -fs hfs\n") {
+		t.Errorf("the HFS volume is not named:\n%s", out)
+	}
+	if out := info("-fs", "hfs"); !strings.Contains(out, "Located:     Apple partition") || !strings.Contains(out, "; use -fs iso\n") {
+		t.Errorf("the ISO 9660 volume is not named:\n%s", out)
+	}
+	if out := info("-offset", "0"); !strings.Contains(out, "; use -fs hfs\n") {
+		t.Errorf("the HFS volume is not named:\n%s", out)
+	}
+
+	if out := testout.CaptureStdout(t, func() { run("info", saveImage(t, hfsVolume(t))) }); strings.Contains(out, "Also holds") {
+		t.Errorf("a plain volume is said to hold another:\n%s", out)
+	}
+}
+
+// Two volumes of one format are told apart by their partitions.
+func TestInfoNamesTheSecondPartition(t *testing.T) {
+	fat := smallFAT()
+	n := uint32(len(fat) / sector)
+	img := make([]byte, sector)
+	putMBR(img, mbrPart{6, 1, n}, mbrPart{6, 1 + n, n})
+	path := saveImage(t, slices.Concat(img, fat, fat))
+	out := testout.CaptureStdout(t, func() { run("info", path) })
+	if strings.Count(out, "Also holds") != 1 || !strings.Contains(out, "; use -fs fat -partition 2\n") {
+		t.Errorf("the second partition is not named:\n%s", out)
+	}
+	expectAt(t, path, "partition 2", "FAT", subcmd.ExitOK, "-fs", "fat", "-partition", "2")
 }

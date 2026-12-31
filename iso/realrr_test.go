@@ -131,7 +131,7 @@ func TestLostJolietRootFallsBackToThePrimaryTree(t *testing.T) {
 		t.Fatal("the fixture does not use Joliet")
 	}
 	want := len(walkAll(t, sound))
-	r := openLosing(t, img, sound.jolietRootLBA)
+	r := openLosing(t, img, sound.trees[treeJoliet].lba)
 	if got := walkAll(t, r); r.UsesJoliet() || len(got) != want {
 		t.Errorf("Joliet %v, %d entries; want the primary tree's %d", r.UsesJoliet(), len(got), want)
 	}

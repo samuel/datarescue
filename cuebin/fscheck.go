@@ -12,6 +12,7 @@ import (
 	"samuelks.com/datarescue/ddrescue"
 	"samuelks.com/datarescue/hfs"
 	"samuelks.com/datarescue/iso"
+	"samuelks.com/datarescue/udf"
 )
 
 // FSType identifies a detected filesystem on the disc.
@@ -22,6 +23,8 @@ const (
 	FSISO9660
 	FSApplePartitionMap
 	FSHFS
+	FSHFSPlus
+	FSUDF
 )
 
 func (t FSType) String() string {
@@ -32,6 +35,10 @@ func (t FSType) String() string {
 		return "Apple Partition Map"
 	case FSHFS:
 		return "HFS"
+	case FSHFSPlus:
+		return "HFS+"
+	case FSUDF:
+		return "UDF"
 	default:
 		return "Unknown"
 	}
@@ -134,63 +141,128 @@ func (r *FSResult) addIssue(format string, args ...any) {
 	r.Issues = append(r.Issues, fmt.Sprintf(format, args...))
 }
 
-// CheckFilesystem detects and traverses the filesystem on the disc, marking
-// each file's bad sectors from vr when it is non-nil. It reads src.Checked, so
-// a range the rescue never recovered is never decoded as structure.
+// CheckFilesystems detects and traverses every filesystem on the disc, marking
+// each file's bad sectors from vr when it is non-nil. A hybrid disc has one for
+// each kind of computer. It reads src.Checked, so a range the rescue never
+// recovered is never decoded as structure.
 //
 // Damage is collected rather than fatal. There is no error return because no
-// failure here should cost the operator the rest of the report: a filesystem
-// that cannot be reached is reported as an issue on an FSUnknown result.
-func CheckFilesystem(src *Source, tracks []CueTrack, vr *VerifyResult) *FSResult {
+// failure here should cost the operator the rest of the report. There is always
+// a result: a disc on which nothing can be reached yields an FSUnknown one that
+// says why.
+func CheckFilesystems(src *Source, tracks []CueTrack, vr *VerifyResult) []*FSResult {
+	// What goes wrong before a filesystem is found is reported with the first.
+	var pending FSResult
 	sectorSize, err := BinSectorSize(tracks)
 	if err != nil {
-		// An unusable sector stride is reported like any other finding rather
-		// than failing the whole report.
-		res := &FSResult{Type: FSUnknown}
-		res.addIssue("%s", err)
-		return res
+		pending.addIssue("%s", err)
+		return []*FSResult{&pending}
 	}
 	ra := src.Checked()
+	var found []*FSResult
 
-	// Try ISO 9660 (including Joliet and Rock Ridge extensions).
-	r, isoErr := iso.OpenReaderWithSectorSize(ra, sectorSize)
-	if isoErr == nil {
-		return buildISOFSResult(r, vr)
+	switch v, err := udf.Open(ra, src.Size); {
+	case err == nil:
+		found = append(found, buildUDFResult(v, sectorSize, vr))
+	case !errors.Is(err, udf.ErrNotUDF):
+		pending.addIssue("%s", err)
 	}
-	// Opening the reader has already accepted the sector size.
+
+	switch r, err := iso.OpenReaderWithSectorSize(ra, sectorSize); {
+	case err == nil:
+		found = append(found, buildISOFSResult(r, vr))
+	case errors.Is(err, iso.ErrPVDUnrecovered):
+		// "The volume descriptor was never recovered" and "this disc carries no
+		// ISO 9660" are different answers, and only the map tells them apart.
+		pending.addIssue("%s", err)
+	}
+
+	apple, err := appleVolumes(ra, src.Size, sectorSize, vr)
+	for _, res := range apple {
+		// A map with no volume that opened matters only for what is wrong with
+		// it, unless it is all there is.
+		if len(found) == 0 || res.Type != FSApplePartitionMap || len(res.Issues) > 0 {
+			found = append(found, res)
+		}
+	}
+	if len(found) == 0 {
+		if err != nil {
+			// Returning FSUnknown silently would claim the disc has no filesystem.
+			pending.addIssue("sector 0 would not read, and no partition map was found: %s", err)
+		}
+		return []*FSResult{&pending}
+	}
+	found[0].Issues = append(pending.Issues, found[0].Issues...)
+	return found
+}
+
+// appleVolumes looks for an Apple partition map and for an HFS volume with no
+// map, which starts where the disc does. The error is why sector 0 did not read
+// when neither was found.
+//
+// The map is parsed structurally: one disc in this archive carries the string
+// "Apple_HFS" six times, only one of which is an entry.
+func appleVolumes(ra io.ReaderAt, size int64, sectorSize int, vr *VerifyResult) ([]*FSResult, error) {
+	// BinSectorSize has already accepted the sector size.
 	geoms, _ := iso.Geometries(sectorSize)
-
-	res := &FSResult{Type: FSUnknown}
-	// "The volume descriptor was never recovered" and "this disc carries no ISO
-	// 9660" are different answers, and only the map can tell them apart.
-	if errors.Is(isoErr, iso.ErrPVDUnrecovered) {
-		res.addIssue("%s", isoErr)
-	}
-
-	// Try Apple Partition Map / HFS.
-	//
-	// A driver descriptor record in sector 0 says this is an Apple-formatted
-	// disc. The map is then parsed structurally: one disc in this archive
-	// carries the string "Apple_HFS" six times, only one of which is an entry.
 	var sec0Err error
 	for _, g := range geoms {
 		sr := &sectorReader{ra: ra, geom: g}
 		var sig [2]byte
 		_, err := sr.ReadAt(sig[:], 0)
-		if err == nil && sig != apm.DriverSignature {
-			continue
+		if err != nil || sig == apm.DriverSignature {
+			out := parseAPM(sr, vr)
+			// The map does not need sector 0, so it was looked for anyway.
+			if err == nil || out[0].Type != FSApplePartitionMap {
+				return out, nil
+			}
+			sec0Err = err
 		}
-		out := parseAPM(sr, vr)
-		if err == nil || out.Type == FSHFS {
-			out.Issues = append(res.Issues, out.Issues...)
-			return out
+		cooked := size / int64(sectorSize) * iso.UserDataSize
+		if vol, err := hfs.Open(sr, 0, cooked); err == nil {
+			res := &FSResult{}
+			fillHFS(res, vol, vr)
+			return []*FSResult{res}, nil
 		}
-		// The map does not need sector 0, so it was looked for anyway.
-		sec0Err = err
 	}
-	if sec0Err != nil {
-		// Returning FSUnknown silently would claim the disc has no filesystem.
-		res.addIssue("sector 0 would not read, and no partition map was found: %s", sec0Err)
+	return nil, sec0Err
+}
+
+// buildUDFResult describes an open UDF volume and maps each file to the disc
+// sectors holding it.
+func buildUDFResult(v *udf.Volume, sectorSize int, vr *VerifyResult) *FSResult {
+	res := &FSResult{Type: FSUDF, VolumeLabel: v.Label, DeclaredSectors: v.Bytes() / int64(sectorSize)}
+	res.checkEnd((v.End()+int64(sectorSize)-1)/int64(sectorSize), vr)
+	// Walk fails only when the callback does, or for a root that Open read.
+	if err := v.Walk(func(e udf.Entry) error {
+		if e.IsDir() || e.Symlink != "" {
+			return nil
+		}
+		entry := FileEntry{Path: e.Path}
+		var ranges []SectorRange
+		v.Ranges(e, func(rg udf.ImageRange) {
+			start := rg.ImageOffset / int64(sectorSize)
+			end := (rg.ImageOffset + rg.Length + int64(sectorSize) - 1) / int64(sectorSize)
+			if n := len(ranges); n > 0 && ranges[n-1].End == start {
+				ranges[n-1].End = end
+				return
+			}
+			ranges = append(ranges, SectorRange{Start: start, End: end})
+		})
+		entry.setSectors(ranges)
+		if vr != nil {
+			entry.mark(vr)
+		}
+		if entry.Affected() {
+			res.AffectedFiles++
+		}
+		res.Files = append(res.Files, entry)
+		return nil
+	}); err != nil {
+		res.addIssue("%s", err)
+	}
+	for _, is := range v.Issues() {
+		res.addIssue("%s", is)
 	}
 	return res
 }
@@ -263,13 +335,16 @@ func (sr *sectorReader) ReadAt(p []byte, off int64) (int, error) {
 
 // parseAPM walks an Apple partition map and looks inside the HFS volumes it
 // lists.
-func parseAPM(sr *sectorReader, vr *VerifyResult) *FSResult {
+//
+// The first result carries what the map itself has to say. It is of type
+// FSApplePartitionMap when no volume opened.
+func parseAPM(sr *sectorReader, vr *VerifyResult) []*FSResult {
 	res := &FSResult{Type: FSApplePartitionMap}
 
 	m, err := apm.ReadMap(sr, 0)
 	if err != nil {
 		res.addIssue("the Apple partition map would not read: %s", err)
-		return res
+		return []*FSResult{res}
 	}
 	for _, is := range m.Issues {
 		if is.Damage {
@@ -288,8 +363,7 @@ func parseAPM(sr *sectorReader, vr *VerifyResult) *FSResult {
 		res.addNote("Apple partition %d is %s and was not examined", e.Index, apm.TypeDescription(e.TypeName()))
 	}
 
-	// Try every HFS partition in map order and take the first that opens: a
-	// disc may have more than the two entries the simplest ones carry.
+	out := []*FSResult{res}
 	for i := range m.Entries {
 		e := &m.Entries[i]
 		if !apm.IsHFS(e.TypeName()) {
@@ -302,21 +376,27 @@ func parseAPM(sr *sectorReader, vr *VerifyResult) *FSResult {
 			res.addIssue("HFS volume at byte %d would not open: %s", e.Offset(), err)
 			continue
 		}
-		mdb := &vol.MDB
-		end := e.Offset() + int64(mdb.AllocationStartBlock)*512 + int64(mdb.AllocationBlocks)*int64(mdb.AllocationBlockSize)
-		res.checkEnd((end+iso.UserDataSize-1)/iso.UserDataSize, vr)
-		fillHFS(res, vol, vr)
-		return res
+		volume := res
+		if res.Type != FSApplePartitionMap {
+			volume = &FSResult{}
+			out = append(out, volume)
+		}
+		fillHFS(volume, vol, vr)
 	}
-	return res
+	return out
 }
 
 // fillHFS describes an open HFS volume and maps each file's forks to the disc
 // sectors holding them.
 func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 	res.Type = FSHFS
-	res.VolumeLabel = vol.MDB.Label()
-	res.DeclaredSectors = int64(vol.MDB.AllocationBlocks) * int64(vol.MDB.AllocationBlockSize) / iso.UserDataSize
+	if vol.Header != nil {
+		res.Type = FSHFSPlus
+	}
+	end := vol.AllocBlockOffset(vol.Blocks())
+	res.checkEnd((end+iso.UserDataSize-1)/iso.UserDataSize, vr)
+	res.VolumeLabel = vol.Label()
+	res.DeclaredSectors = vol.Bytes() / iso.UserDataSize
 
 	diagnostics := func(prefix string) {
 		for _, d := range vol.Diagnostics() {
