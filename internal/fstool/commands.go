@@ -373,6 +373,7 @@ type ExtractFlags struct {
 	Verbose bool
 	Forks   string
 	Ext     bool
+	Orphans bool
 }
 
 // Register adds the extract flags.
@@ -381,6 +382,8 @@ func (xf *ExtractFlags) Register(fs *FlagSet) {
 	fs.BoolVar(&xf.Verbose, "v", false, "print each file as it is written")
 	fs.StringVar(&xf.Forks, "forks", ForksAppleDouble,
 		"what to do with a resource fork: appledouble, separate, data (drop and report), none")
+	fs.BoolVar(&xf.Orphans, "orphans", false,
+		"write the data the orphans command lists instead of the files in the directory tree")
 	// Shared across drivers, as -forks is. A driver-owned flag given against
 	// another format is a usage error, and an operator extracting a directory of
 	// rescued images should not have to know which format each one is before
@@ -405,6 +408,15 @@ func Extract(c *Context, xf *ExtractFlags) int {
 		c.Errorf("%s", err)
 		return subcmd.ExitFor(err)
 	}
+	walk := c.Volume.Walk
+	if xf.Orphans {
+		o, err := orphaner(c)
+		if err != nil {
+			c.Errorf("%s", err)
+			return subcmd.ExitFor(err)
+		}
+		walk = o.WalkOrphans
+	}
 	sink, err := xf.Dest.Open(c.Path, c.Image.MapPath)
 	if err != nil {
 		c.Errorf("%s", err)
@@ -422,14 +434,14 @@ func Extract(c *Context, xf *ExtractFlags) int {
 		// recovers a file from a tree that will not enumerate, and keeps the
 		// two failures apart: the volume not holding the path is a failure of
 		// the run, a directory on the way that would not read is the medium.
-		if done := extractNamed(c, run, xf, dn, named); done {
+		if done := !xf.Orphans && extractNamed(c, run, xf, dn, named); done {
 			return run.Finish([]string{c.Path})
 		}
 	}
 
 	sel := selection(c.Args, false)
-	diags, werr := c.Volume.Walk(func(e Entry) error {
-		if !sel.wants(e.Path) {
+	diags, werr := walk(func(e Entry) error {
+		if e.Deleted || !sel.wants(e.Path) {
 			return nil
 		}
 		// Counted here as well as matched: Finish fails the run for a requested
@@ -669,6 +681,9 @@ func Verify(c *Context, verbose bool) int {
 
 	var dirs, files, damaged int
 	diags, err := c.Volume.Walk(func(e Entry) error {
+		if e.Deleted {
+			return nil // its clusters may be another file's by now
+		}
 		if e.Dir {
 			dirs++
 			return nil
@@ -753,18 +768,27 @@ func verifyStream(rep *Report, name string, size int64, r io.Reader, err error, 
 
 // ---- orphans ---------------------------------------------------------------
 
+// orphaner returns the volume as an Orphaner, or a usage error.
+func orphaner(c *Context) (Orphaner, error) {
+	o, ok := c.Volume.(Orphaner)
+	if !ok {
+		return nil, subcmd.Usage(fmt.Errorf(
+			"orphans applies only to a volume that tracks allocation outside its directory tree; %s holds %s",
+			c.Path, c.Driver.Summary()))
+	}
+	return o, nil
+}
+
 // Orphans lists data that is allocated but not reachable from any directory
 // entry. Only some formats support it. For one that does not, the operator has
 // asked for something this image cannot provide, which is a usage error
 // however late it is noticed, the same as a flag that does not apply.
 func Orphans(c *Context, verbose bool) int {
 	c.printOpening()
-	o, ok := c.Volume.(Orphaner)
-	if !ok {
-		c.Errorf("%s", subcmd.Usage(fmt.Errorf(
-			"orphans applies only to a volume that tracks allocation outside its directory tree; %s holds %s",
-			c.Path, c.Driver.Summary())))
-		return subcmd.ExitUsage
+	o, err := orphaner(c)
+	if err != nil {
+		c.Errorf("%s", err)
+		return subcmd.ExitFor(err)
 	}
 	found, err := o.Orphans(os.Stdout, verbose)
 	if err != nil {

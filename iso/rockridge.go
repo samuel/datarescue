@@ -68,9 +68,7 @@ func (w *walker) parseRockRidge(rec []byte, nameLen int) rockRidge {
 	if len(st.nmParts) > 0 {
 		rr.name = strings.Join(st.nmParts, "")
 	}
-	if len(st.slParts) > 0 {
-		rr.symlink = strings.Join(st.slParts, "")
-	}
+	rr.symlink = st.target.String()
 	return rr
 }
 
@@ -80,7 +78,7 @@ func (w *walker) parseRockRidge(rec []byte, nameLen int) rockRidge {
 type suaState struct {
 	nmParts []string
 	nmDone  bool
-	slParts []string
+	target  slTarget
 	slDone  bool
 	rr      rockRidge // PX, TF and damage; the first PX and TF are used
 	pxSeen  bool
@@ -103,7 +101,7 @@ const maxCEDepth = 8
 // (lba, offset) the visited set has not seen, so eight levels of a hundred CEs
 // each is far more reads than any image holds.
 func (w *walker) parseSUA(sua []byte, st *suaState) {
-	var ceFollowed bool
+	var ce []byte
 	for i := 0; i+4 <= len(sua); {
 		if sua[i] == 0x00 {
 			break
@@ -127,7 +125,7 @@ func (w *walker) parseSUA(sua []byte, st *suaState) {
 		case "SL":
 			if !st.slDone && len(data) >= 2 {
 				flags := data[0]
-				st.slParts = append(st.slParts, parseSLComponents(data[1:]))
+				st.target.add(data[1:])
 				if flags&0x01 == 0 {
 					st.slDone = true
 				}
@@ -155,16 +153,20 @@ func (w *walker) parseSUA(sua []byte, st *suaState) {
 		// The walk reports no ".." entries and reaches a relocated directory
 		// through its placeholder, so its parent is already the right one.
 		case "CE":
-			if !ceFollowed && len(data) >= 12 {
-				ceFollowed = true
-				w.parseCE(
-					int64(binary.LittleEndian.Uint32(data[0:4])),
-					int64(binary.LittleEndian.Uint32(data[4:8])),
-					int64(binary.LittleEndian.Uint32(data[8:12])),
-					st)
+			if ce == nil && len(data) >= 24 {
+				ce = data
 			}
 		}
 		i += entLen
+	}
+	// The continuation comes after everything in its area, wherever in the area
+	// the CE entry is. Each field is stored in both byte orders.
+	if ce != nil {
+		w.parseCE(
+			int64(binary.LittleEndian.Uint32(ce[0:4])),
+			int64(binary.LittleEndian.Uint32(ce[8:12])),
+			int64(binary.LittleEndian.Uint32(ce[16:20])),
+			st)
 	}
 }
 
@@ -342,29 +344,47 @@ func entryMode(e DirEntry) fs.FileMode {
 	return mode
 }
 
-// parseSLComponents reconstructs a symlink target from Rock Ridge SL component records.
-func parseSLComponents(data []byte) string {
-	var parts []string
-	for i := 0; i+2 <= len(data); {
-		compFlags := data[i]
-		compLen := int(data[i+1])
-		i += 2
-		if i+compLen > len(data) {
-			break
+// SL component flags.
+const (
+	slContinue = 0x01 // the next component continues this one's name
+	slCurrent  = 0x02
+	slParent   = 0x04
+	slRoot     = 0x08
+)
+
+// slTarget assembles a symlink target from SL component records. A target can
+// span several SL entries, and one component's name several records.
+type slTarget struct {
+	strings.Builder
+	// joined says the next component is separated from what is there by a slash.
+	joined bool
+}
+
+func (t *slTarget) add(data []byte) {
+	for len(data) >= 2 {
+		flags, n := data[0], int(data[1])
+		if 2+n > len(data) {
+			return
+		}
+		name := string(data[2 : 2+n])
+		data = data[2+n:]
+		if flags&slRoot != 0 {
+			t.WriteByte('/')
+			t.joined = false
+			continue
 		}
 		switch {
-		case compFlags&0x08 != 0: // root
-			parts = append(parts, "/")
-		case compFlags&0x04 != 0: // parent
-			parts = append(parts, "..")
-		case compFlags&0x02 != 0: // current
-			parts = append(parts, ".")
-		default:
-			parts = append(parts, string(data[i:i+compLen]))
+		case flags&slParent != 0:
+			name = ".."
+		case flags&slCurrent != 0:
+			name = "."
 		}
-		i += compLen
+		if t.joined {
+			t.WriteByte('/')
+		}
+		t.WriteString(name)
+		t.joined = flags&slContinue == 0
 	}
-	return strings.Join(parts, "/")
 }
 
 // findSP looks for an SP entry in the root's dot record, returning the

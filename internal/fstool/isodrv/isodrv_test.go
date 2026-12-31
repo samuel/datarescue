@@ -391,3 +391,26 @@ func TestLookupUnderAnUnreadableDirectory(t *testing.T) {
 		t.Errorf("Lookup error = %v, want damage rather than ErrNotFound", err)
 	}
 }
+
+// Losing only a raw sector's EDC/ECC loses none of the file.
+func TestARawSectorTrailerIsNotDamage(t *testing.T) {
+	img := testiso.BuildRaw()
+	path := filepath.Join(t.TempDir(), "raw.iso")
+	if err := os.WriteFile(path, img, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const sec = testiso.BigLBA * testiso.RawSectorSize
+	mapText := testiso.DamageRange(img, [2]int{sec + 2064, sec + testiso.RawSectorSize})
+	if err := os.WriteFile(path+".map", []byte(mapText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, vol := open(t, path, New())
+	if _, err := vol.Walk(func(e fstool.Entry) error {
+		if lost, ranges := vol.Damage(e); lost != 0 || ranges != 0 {
+			t.Errorf("%s: %d bytes lost in %d ranges; want none", e.Path, lost, ranges)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

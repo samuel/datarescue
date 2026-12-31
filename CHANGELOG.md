@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fstool` opens a FAT32 volume from its backup boot sector, an HFS volume from
   its spare master directory block, and an ISO 9660 disc from its Joliet
   descriptor when the first copy is lost.
+- `fstool extract -orphans` writes the data no directory entry names, on FAT and
+  ext2/ext3 volumes. `fstool orphans` now also answers for ext2/ext3, and
+  `-unallocated` includes inodes marked free.
+- `fstool -names` picks which names an ISO 9660 disc is read with.
 - `disctool rip` stops cleanly on an interrupt, writing the map and cue sheet
   for the sectors it read.
 
@@ -45,6 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mbr.Partitions` returns `ErrChain` with the partitions it found when an
   extended partition's chain is broken.
 - `extfs.FS.Diagnostics` returns `[]extfs.Diagnostic`.
+- FAT short names are decoded as code page 437.
+- `fat.Table.Cluster`, `fat.FAT.OpenClusterChain` and `fat.FAT.ChainExtents`
+  return the known part of a broken chain. `fat.AllocationSummary` has `Unknown`.
 
 ### Fixed
 
@@ -83,4 +90,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and what kept a filesystem from being found was not printed.
 - `1steptool catalog` and `qictool decompress -o -` exit 1 for damage, not 3.
 - A path given twice to `fstool extract` failed the run.
+- FAT: a file or directory with a broken cluster chain recovered nothing. The
+  clusters before the break are now used, and `extract` fills the rest.
+- FAT: table copies that lost different sectors are combined, and two different
+  end-of-chain markers are no longer a conflict.
+- `fstool ls -deleted` did nothing, and long names of deleted files were cut to 13
+  characters.
+- FAT: accented short names were written as `_`, so two files could collide.
+  Long names with characters outside the basic plane, or with a part missing, were
+  wrong.
+- FAT: `orphans` missed chains that loop.
+- ext2/ext3: one unreadable directory block lost every name after it, and a
+  zeroed group descriptor table was used instead of its backup.
+- HFS: a lost catalog header lost the volume, and a damaged extents overflow node
+  lost the records after it.
+- HFS: volumes with allocation blocks over 64 KiB were refused, and part of the
+  data before a bad sector was dropped.
+- ISO 9660: Rock Ridge names and symlink targets continued in another area were
+  lost, and symlink targets could have extra or missing slashes.
+- ISO 9660: a lost directory sector hid every directory under it, and an
+  unreadable Joliet root lost the disc.
+- ISO 9660: a raw sector missing only its error correction data counted as lost.
+- Corrupt FAT and ext2/ext3 directory and group sizes could ask for gigabytes of
+  memory.
 - A ddrescue map listing no blocks is no longer treated as no map.

@@ -284,9 +284,14 @@ type TailVerifier interface {
 }
 
 // Orphaner is a volume that can find data allocated but reachable from no
-// directory entry. Only FAT can, so the subcommand is a usage error elsewhere.
+// directory entry: FAT through its table and ext2 through its inodes. The
+// subcommand is a usage error elsewhere.
 type Orphaner interface {
+	// Orphans writes a report of them and returns how many there are.
 	Orphans(w io.Writer, verbose bool) (found int, err error)
+	// WalkOrphans yields them as entries Open accepts, under names made up from
+	// where they were found.
+	WalkOrphans(fn func(Entry) error) ([]Diagnostic, error)
 }
 
 // Forked is a volume whose entries carry more than one stream, which only HFS

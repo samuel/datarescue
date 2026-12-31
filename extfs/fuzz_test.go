@@ -89,7 +89,7 @@ func FuzzParseDirData(f *testing.F) {
 		if blkSize <= 0 || blkSize > 1<<16 {
 			t.Skip()
 		}
-		entries, _ := parseDirData(data, blkSize, hasFiletype, includeDeleted)
+		entries, _ := parseDirBlock(data[:min(blkSize, len(data))], hasFiletype, includeDeleted)
 		for _, e := range entries {
 			// A name must have come from inside the buffer it was parsed from.
 			if len(e.Name) > len(data) {

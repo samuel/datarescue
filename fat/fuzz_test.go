@@ -54,6 +54,7 @@ func FuzzOpen(f *testing.F) {
 				t.Fatalf("%q declared %d bytes and delivered %d", e.Name, e.FileSize, n)
 			}
 		}
+		_, _ = fs.WalkDeleted(func(string, *fat.DirectoryEntry) error { return nil })
 		summary, err := fs.AllocationSummary()
 		if err == nil && int64(summary.Total) != fs.DataClusters() {
 			t.Fatalf("the summary counts %d clusters where the data region holds %d",
@@ -72,6 +73,9 @@ func FuzzOpen(f *testing.F) {
 						t.Fatalf("orphan chain from %d reaches cluster %d, past the last of %d",
 							o.StartCluster, c, last)
 					}
+				}
+				if o.LooksLikeDir {
+					_, _ = fs.WalkOrphanDir(o, func(string, *fat.DirectoryEntry) error { return nil })
 				}
 				if o.Size != int64(len(o.Clusters))*int64(fs.ClusterSize) {
 					t.Fatalf("orphan chain from %d holds %d clusters and claims %d bytes",

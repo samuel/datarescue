@@ -194,14 +194,19 @@ func TestAFlagFromAnotherFormatIsAUsageError(t *testing.T) {
 // orphans is in the usage listing for every format, because the command is
 // chosen before the image is opened. Against a volume that does not support it
 // it is a usage error, the same as a flag that does not apply.
-func TestOrphansOnlyAnswersForFAT(t *testing.T) {
-	if code := run("orphans", extImage(t)); code != subcmd.ExitUsage {
-		t.Errorf("orphans on an ext2 image = %d; want ExitUsage", code)
+func TestOrphansAnswersForFATAndExt(t *testing.T) {
+	if code := run("orphans", isoImage(t)); code != subcmd.ExitUsage {
+		t.Errorf("orphans on an ISO image = %d; want ExitUsage", code)
 	}
-	var code int
-	testout.CaptureStdout(t, func() { code = run("orphans", fatImage(t)) })
-	if code != subcmd.ExitOK {
-		t.Errorf("orphans on a sound FAT image = %d; want ExitOK", code)
+	if code := run("extract", "-orphans", "-o", t.TempDir(), isoImage(t)); code != subcmd.ExitUsage {
+		t.Errorf("extract -orphans on an ISO image = %d; want ExitUsage", code)
+	}
+	for _, image := range []func(*testing.T) string{fatImage, extImage} {
+		var code int
+		testout.CaptureStdout(t, func() { code = run("orphans", image(t)) })
+		if code != subcmd.ExitOK {
+			t.Errorf("orphans on a sound image = %d; want ExitOK", code)
+		}
 	}
 }
 

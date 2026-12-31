@@ -70,6 +70,9 @@ func (v *volume) Info(w io.Writer) error {
 	if summary.Bad > 0 {
 		p("Clusters (bad):   %d", summary.Bad)
 	}
+	if summary.Unknown > 0 {
+		p("Clusters (unknown): %d, their FAT entries unreadable in every copy", summary.Unknown)
+	}
 	return nil
 }
 
@@ -183,7 +186,7 @@ func (v *volume) VerifyTail(rep *fstool.Report) {
 			summary.Orphaned, humanize.Bytes(int64(summary.Orphaned)*int64(v.f.ClusterSize)))
 	}
 	if summary.Total > 0 {
-		rep.Printf("Clusters:    %d total, %d free, %d used, %d orphaned, %d bad",
-			summary.Total, summary.Free, summary.Reachable, summary.Orphaned, summary.Bad)
+		rep.Printf("Clusters:    %d total, %d free, %d used, %d orphaned, %d bad, %d unknown",
+			summary.Total, summary.Free, summary.Reachable, summary.Orphaned, summary.Bad, summary.Unknown)
 	}
 }

@@ -102,19 +102,32 @@ func (v *volume) Close() error { return nil }
 
 // key carries the directory entry, so Open and Damage reach the cluster chain
 // without resolving the path again.
-type key struct{ e *fat.DirectoryEntry }
+type key struct {
+	e *fat.DirectoryEntry
+	// orphan is the chain itself, for data no directory entry names. e is nil.
+	orphan *fat.OrphanChain
+}
 
 func (v *volume) Walk(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error) {
-	issues, err := v.f.Walk(func(path string, e *fat.DirectoryEntry) error {
+	walk := v.f.Walk
+	if v.d.deleted {
+		walk = v.f.WalkDeleted
+	}
+	issues, err := walk(func(path string, e *fat.DirectoryEntry) error {
 		return fn(entryFor(path, e))
 	})
+	return diagnostics("", issues), err
+}
+
+// diagnostics converts what a walk found. prefix is where the walk started.
+func diagnostics(prefix string, issues []fat.WalkIssue) []fstool.Diagnostic {
 	diags := make([]fstool.Diagnostic, 0, len(issues))
 	for _, wi := range issues {
 		diags = append(diags, fstool.Diagnostic{
-			Path: wi.Path, Kind: kindOf(wi), Damage: true, Text: wi.Err.Error(),
+			Path: strings.Trim(prefix+"/"+wi.Path, "/"), Kind: kindOf(wi), Damage: true, Text: wi.Err.Error(),
 		})
 	}
-	return diags, err
+	return diags
 }
 
 // kindOf separates a directory that would not read from a problem the reader
@@ -200,9 +213,17 @@ func (v *volume) Open(e fstool.Entry) (fstool.Reader, error) {
 	de := k.e
 	// An empty file needs no special case: OpenClusterChain returns an empty
 	// reader whatever the entry's first cluster says.
+	if k.orphan != nil {
+		return v.f.OpenOrphan(k.orphan)
+	}
 	r, err := v.f.OpenClusterChain(de.FirstCluster, int64(de.FileSize))
 	if err == nil {
-		return r, nil
+		// A chain that covers only part of the file is still worth reading,
+		// unless the operator asked for the clusters after it to be guessed.
+		if !v.d.contiguous || r.ChainErr() == nil {
+			return r, nil
+		}
+		err = r.ChainErr()
 	}
 	if !v.d.contiguous || de.FirstCluster < 2 || de.FileSize == 0 {
 		return nil, err
@@ -244,14 +265,22 @@ func (r contiguousReader) Guess() string {
 // the files it affected before anything reads them.
 func (v *volume) Damage(e fstool.Entry) (int64, int) {
 	k, ok := e.Key.(key)
-	if !ok || v.im.MapPath == "" || k.e.FirstCluster < 2 {
+	if !ok || v.im.MapPath == "" || e.Deleted {
+		return 0, 0 // nothing says which clusters a deleted entry had
+	}
+	var extents []fat.Extent
+	var err error
+	switch {
+	case k.orphan != nil:
+		extents, err = v.f.OrphanExtents(k.orphan)
+	case k.e.FirstCluster < 2:
 		return 0, 0
+	case k.e.Subdirectory:
+		// A directory declares no size; take the whole chain.
+		extents, err = v.f.ChainExtents(k.e.FirstCluster, 0)
+	default:
+		extents, err = v.f.ChainExtents(k.e.FirstCluster, int64(k.e.FileSize))
 	}
-	size := int64(k.e.FileSize)
-	if k.e.Subdirectory {
-		size = 0 // a directory declares no size; take the whole chain
-	}
-	extents, err := v.f.ChainExtents(k.e.FirstCluster, size)
 	if err != nil && len(extents) == 0 {
 		return 0, 0 // the chain itself is unusable; the read path reports that
 	}
@@ -300,6 +329,9 @@ func (v *volume) Orphans(w io.Writer, verbose bool) (int, error) {
 		}
 		fmt.Fprintf(w, "[%d] cluster=%-6d  clusters=%-4d  size=%-12s  %s\n", //nolint:errcheck // report output
 			i+1, o.StartCluster, len(o.Clusters), humanize.Bytes(o.Size), kind)
+		if o.Cut != nil {
+			fmt.Fprintf(w, "      incomplete: %s\n", o.Cut) //nolint:errcheck // report output
+		}
 		if verbose && o.LooksLikeDir {
 			for _, e := range o.Entries {
 				if e.Name == "." || e.Name == ".." {
@@ -310,6 +342,51 @@ func (v *volume) Orphans(w io.Writer, verbose bool) (int, error) {
 		}
 	}
 	return len(orphans), nil
+}
+
+// WalkOrphans yields what the orphaned chains hold: the files of each orphaned
+// directory under a folder named for its first cluster, and every chain no such
+// directory names as one file.
+func (v *volume) WalkOrphans(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error) {
+	orphans, err := v.f.FindOrphans()
+	if err != nil {
+		return nil, err
+	}
+	diags := v.Diagnostics()
+	written := make(map[uint32]bool, len(orphans)) // by first cluster, false until yielded
+	for _, o := range orphans {
+		written[o.StartCluster] = false
+	}
+	write := func(o *fat.OrphanChain) error {
+		written[o.StartCluster] = true
+		name := fmt.Sprintf("cluster-%08d", o.StartCluster)
+		if !o.LooksLikeDir {
+			return fn(fstool.Entry{Path: name + ".bin", Size: o.Size, Mode: "------", Key: key{orphan: o}})
+		}
+		issues, err := v.f.WalkOrphanDir(o, func(path string, e *fat.DirectoryEntry) error {
+			// A name whose clusters belong to something else now would only
+			// yield that file's data under the wrong name.
+			if _, ok := written[e.FirstCluster]; !ok && e.FirstCluster != 0 {
+				return nil
+			}
+			written[e.FirstCluster] = true
+			return fn(entryFor(name+"/"+path, e))
+		})
+		diags = append(diags, diagnostics(name, issues)...)
+		return err
+	}
+	// The second pass takes what the first leaves, which is directories naming
+	// each other.
+	for _, named := range []bool{false, true} {
+		for _, o := range orphans {
+			if o.Named == named && !written[o.StartCluster] {
+				if err := write(o); err != nil {
+					return diags, err
+				}
+			}
+		}
+	}
+	return diags, nil
 }
 
 // formatAttrs renders the entry's attributes as "drhsaD" — directory,

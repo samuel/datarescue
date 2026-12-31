@@ -100,6 +100,10 @@ type dirWalk struct {
 	path   string
 	depth  int
 	issues int
+	// damaged is set when entries may be missing, and subdirs holds the
+	// locations of the subdirectories that are not.
+	damaged bool
+	subdirs map[int64]bool
 
 	chain    *DirEntry
 	chainRaw string // the chain's file identifier as recorded
@@ -183,8 +187,11 @@ func (w *walker) walkDir(lba, size int64, path string, depth int) error {
 		dirSectors = maxDirSectors
 	}
 
-	d := &dirWalk{w: w, path: path, depth: depth}
+	d := &dirWalk{w: w, path: path, depth: depth, subdirs: make(map[int64]bool)}
 	err := d.read(lba, dirSectors)
+	if err == nil && d.damaged {
+		err = d.recoverSubdirs(lba)
+	}
 	if errors.Is(err, errSkipRest) {
 		return nil
 	}
@@ -200,6 +207,7 @@ func (d *dirWalk) read(lba, dirSectors int64) error {
 			// Past the end of the image nothing more can be read. The volume
 			// size bounding the loop comes off the disc, and a damaged one
 			// would otherwise drive billions of reads that all fail here.
+			d.damaged = true
 			d.issue("directory %s runs past the end of the image at sector %d; the rest is not read", path, lba+sec)
 			if err := d.endChain("is cut short by the end of the image"); err != nil {
 				return err
@@ -209,6 +217,7 @@ func (d *dirWalk) read(lba, dirSectors int64) error {
 		if err != nil {
 			// One unreadable sector loses only the entries it holds: the rest of
 			// this directory and the rest of the tree are still walked.
+			d.damaged = true
 			d.issue("directory %s: sector %d unreadable, the entries in it are lost: %s", path, lba+sec, err)
 			// The rest of a multi-extent file may have been in that sector,
 			// and records after it cannot be shown to continue the same file.
@@ -223,15 +232,18 @@ func (d *dirWalk) read(lba, dirSectors int64) error {
 				break // padding to the end of the sector
 			}
 			if recLen == 0 {
+				d.damaged = true
 				d.issue("directory %s: sector %d does not start with a record of the directory itself, so the entries in it are lost", path, lba)
 				break
 			}
 			if offset+recLen > len(data) {
+				d.damaged = true
 				d.issue("directory %s: sector %d holds a record that does not fit at byte %d, so the entries after it are lost", path, lba+sec, offset)
 				break
 			}
 			rec := data[offset : offset+recLen]
 			if recLen < minRecord || rec[32] == 0 || minRecord-1+int(rec[32]) > recLen {
+				d.damaged = true
 				d.issue("directory %s: sector %d holds a damaged record at byte %d, so its entry is lost", path, lba+sec, offset)
 				offset += recLen
 				continue
@@ -263,6 +275,9 @@ func (d *dirWalk) record(rec []byte) error {
 	w := d.w
 	flags := rec[25]
 	isDir := flags&flagDirectory != 0
+	if isDir {
+		d.subdirs[extentLBA(rec)] = true
+	}
 	raw := string(rec[33 : 33+nameLen])
 	ext := Extent{
 		LBA:  extentLBA(rec),
@@ -364,18 +379,18 @@ func (d *dirWalk) relocatedDir(e DirEntry, fullPath string, lba int64) error {
 	e.Mode = entryMode(e)
 	e.Path = fullPath + "/"
 
-	sec, err := w.r.ReadSector(lba)
+	size, err := w.r.dirSize(lba)
 	switch {
+	case errors.Is(err, errNotDirectory):
+		d.issue("%s: Rock Ridge CL entry points at LBA %d, which does not start with a directory", fullPath, lba)
+		_, err := d.emit(e)
+		return err
 	case err != nil:
 		d.issue("%s: relocated directory at LBA %d unreadable, the entries in it are lost: %s", fullPath, lba, err)
 		_, err := d.emit(e)
 		return err
-	case len(sec) < 34 || int(sec[0]) < 34 || sec[32] != 1 || sec[33] != 0x00:
-		d.issue("%s: Rock Ridge CL entry points at LBA %d, which does not start with a directory", fullPath, lba)
-		_, err := d.emit(e)
-		return err
 	}
-	e.Size = int64(binary.LittleEndian.Uint32(sec[10:14]))
+	e.Size = size
 	descend, err := d.emit(e)
 	if !descend || err != nil {
 		return err

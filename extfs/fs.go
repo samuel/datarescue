@@ -215,42 +215,90 @@ func (fs *FS) readGroupDescriptors() error {
 		}
 	}
 
-	// The GDT follows the superblock in each group that carries a copy. A single
-	// bad sector in the primary table would otherwise fail Open outright.
+	// The GDT follows the superblock in each group that carries a copy. Each
+	// descriptor is taken from the first copy where it reads and makes sense,
+	// so copies damaged in different places complete each other.
+	fs.gds = make([]GroupDescriptor, numGroups)
 	primary := int64(sb.FirstDataBlock) + 1
-	err := fs.readGroupDescriptorsAt(primary, numGroups)
-	if err == nil {
+	missing, err := fs.fillGroupDescriptors(primary, numGroups, fs.soundDescriptor)
+	if missing == 0 {
 		return nil
 	}
-	fs.diag("primary group descriptor table unreadable (%s); trying backups", err)
+	if err == nil {
+		err = errors.New("the entries name impossible blocks")
+	}
+	fs.diag("primary group descriptor table: %d of %d descriptors unusable (%s); trying backups", missing, numGroups, err)
 	for _, group := range backupGroups {
-		if int(group) >= numGroups {
+		if int(group) >= numGroups || missing == 0 {
 			break
 		}
-		blk := int64(sb.FirstDataBlock) + int64(group)*int64(sb.BlocksPerGroup) + 1
-		if bErr := fs.readGroupDescriptorsAt(blk, numGroups); bErr == nil {
-			fs.diag("using backup group descriptor table from group %d", group)
-			return nil
+		blk := primary + int64(group)*int64(sb.BlocksPerGroup)
+		left, _ := fs.fillGroupDescriptors(blk, numGroups, fs.soundDescriptor) // a copy that will not read supplies nothing
+		if left < missing {
+			fs.diag("using %d descriptor(s) from the backup group descriptor table in group %d", missing-left, group)
 		}
+		missing = left
 	}
-	return err
+	if missing > 0 {
+		// One whose bitmaps are wrong still leads to the group's inodes.
+		missing, _ = fs.fillGroupDescriptors(primary, numGroups, fs.plausibleInodeTable)
+	}
+	switch {
+	case missing == numGroups:
+		return err
+	case missing > 0:
+		fs.diag("no usable copy of %d of %d group descriptors; the inodes of those groups are lost", missing, numGroups)
+	}
+	return nil
 }
 
-func (fs *FS) readGroupDescriptorsAt(gdtBlock int64, numGroups int) error {
-	buf := make([]byte, numGroups*groupDescriptorSize)
-	if err := fs.readAt(gdtBlock*int64(fs.blkSize), buf); err != nil {
-		return err
-	}
-	gds := make([]GroupDescriptor, numGroups)
-	for i := range numGroups {
-		gd, err := parseGroupDescriptor(buf[i*groupDescriptorSize:])
-		if err != nil {
-			return fmt.Errorf("extfs: group %d: %w", i, err)
+// fillGroupDescriptors reads the descriptor table at gdtBlock and takes from it
+// the descriptors not found yet that accept allows, returning how many are still missing. It reads
+// a sector at a time, so a bad one costs the descriptors it holds. The error is
+// the first read failure.
+func (fs *FS) fillGroupDescriptors(gdtBlock int64, numGroups int, accept func(int, GroupDescriptor) bool) (missing int, firstErr error) {
+	const perSector = 512 / groupDescriptorSize
+	base := gdtBlock * int64(fs.blkSize)
+	for g := 0; g < numGroups; g += perSector {
+		n := min(perSector, numGroups-g)
+		buf := make([]byte, n*groupDescriptorSize)
+		if err := fs.readAt(base+int64(g)*groupDescriptorSize, buf); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			clear(buf)
 		}
-		gds[i] = gd
+		for i := range n {
+			if fs.gds[g+i] != (GroupDescriptor{}) {
+				continue
+			}
+			gd, err := parseGroupDescriptor(buf[i*groupDescriptorSize:])
+			if err != nil || !accept(g+i, gd) {
+				missing++
+				continue
+			}
+			fs.gds[g+i] = gd
+		}
 	}
-	fs.gds = gds
-	return nil
+	return missing, firstErr
+}
+
+// inGroup reports whether n blocks starting at blk are inside the group, where
+// ext2 and ext3 always put the group's own metadata.
+func (fs *FS) inGroup(group int, blk uint32, n int64) bool {
+	start := int64(fs.sb.FirstDataBlock) + int64(group)*int64(fs.sb.BlocksPerGroup)
+	end := min(start+int64(fs.sb.BlocksPerGroup), int64(fs.sb.BlocksCount))
+	return blk != 0 && int64(blk) >= start && int64(blk)+n <= end
+}
+
+func (fs *FS) plausibleInodeTable(group int, gd GroupDescriptor) bool {
+	bs := int64(fs.blkSize)
+	return fs.inGroup(group, gd.InodeTable, (int64(fs.sb.InodesPerGroup)*int64(fs.sb.InodeSize)+bs-1)/bs)
+}
+
+// soundDescriptor reports whether every block the descriptor names is plausible.
+func (fs *FS) soundDescriptor(group int, gd GroupDescriptor) bool {
+	return fs.plausibleInodeTable(group, gd) && fs.inGroup(group, gd.BlockBitmap, 1) && fs.inGroup(group, gd.InodeBitmap, 1)
 }
 
 // Superblock returns the parsed superblock. BackupGroup is non-zero when Open

@@ -158,13 +158,12 @@ func TestRegressionFATCopyFallback(t *testing.T) {
 	const brokenPath = "fat1_broken/file.txt"
 	tests := []struct {
 		policy    fat.ChainPolicy
-		wantOpen  bool
 		wantDiags bool
 	}{
-		{fat.ChainPolicyStrict, true, true},
-		{fat.ChainPolicyCopy0, false, false},
-		{fat.ChainPolicyCopy1, true, false},
-		{fat.ChainPolicyBestEffort, true, false},
+		{fat.ChainPolicyStrict, true},
+		{fat.ChainPolicyCopy0, false}, // the broken directory still gives up its first cluster
+		{fat.ChainPolicyCopy1, false},
+		{fat.ChainPolicyBestEffort, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.policy.String(), func(t *testing.T) {
@@ -174,19 +173,15 @@ func TestRegressionFATCopyFallback(t *testing.T) {
 			_ = fs.Diagnostics() // drop anything from Open
 
 			r, err := fs.Open(brokenPath)
-			if tc.wantOpen {
-				if err != nil {
-					t.Fatalf("Open(%q) = %v; want success under %s", brokenPath, err, tc.policy)
-				}
-				if _, err := io.ReadAll(r); err != nil {
-					t.Errorf("reading %q: %v", brokenPath, err)
-				}
-			} else if err == nil {
-				t.Fatalf("Open(%q) succeeded under %s; copy 0 has no chain for it", brokenPath, tc.policy)
+			if err != nil {
+				t.Fatalf("Open(%q) = %v; want success under %s", brokenPath, err, tc.policy)
+			}
+			if _, err := io.ReadAll(r); err != nil {
+				t.Errorf("reading %q: %v", brokenPath, err)
 			}
 			diags := fs.Diagnostics()
-			if tc.wantDiags && len(diags) == 0 {
-				t.Errorf("%s resolved the chain with no diagnostic explaining which copy was used", tc.policy)
+			if got := len(diags) > 0; got != tc.wantDiags {
+				t.Errorf("%s: diagnostics %v; want any = %t", tc.policy, diags, tc.wantDiags)
 			}
 			for _, d := range diags {
 				t.Logf("%s: %s", tc.policy, d)
@@ -271,8 +266,8 @@ func TestRegressionChainLongerThanImageIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = fs2.ReadDirectory(0, true)
-	if err == nil || !strings.Contains(err.Error(), "data region") {
-		t.Fatalf("ReadDirectory = %v; want a data-region bound error", err)
+	if err == nil || !strings.Contains(err.Error(), "more than a directory can fill") {
+		t.Fatalf("ReadDirectory = %v; want a directory size bound error", err)
 	}
 }
 

@@ -91,27 +91,31 @@ func TestRawSectorTrailerCostsTheFileNothing(t *testing.T) {
 	}
 }
 
-// The same damage without a gap log: the reader latches, and what it hands over
-// first must be the sector's payload and nothing after it.
-func TestRawSectorTrailerDeliversOnlyThePayload(t *testing.T) {
+// The same without a gap log: the payload is whole, so nothing stops the read.
+func TestRawSectorTrailerDoesNotStopTheRead(t *testing.T) {
 	t.Parallel()
 	_, fr := rawFile(t, eccRange(testiso.BigLBA))
-	got, err := io.ReadAll(fr)
-	if err == nil {
-		t.Fatal("reading over a damaged sector succeeded; want the read to stop at it")
+	if got, err := io.ReadAll(fr); err != nil || !bytes.Equal(got, testiso.BigData()) {
+		t.Errorf("read %d bytes, %v; want the file's own %d", len(got), err, testiso.BigSize)
 	}
-	var sre *iso.SectorReadError
-	if !errors.As(err, &sre) {
-		t.Fatalf("error = %v; want a *iso.SectorReadError", err)
-	}
-	if sre.N != 2048 {
-		t.Errorf("SectorReadError.N = %d; want the sector's 2048 payload bytes, not its raw length", sre.N)
-	}
-	if len(got) != 2048 {
-		t.Fatalf("delivered %d bytes; want the 2048 of payload, with none of the trailer after them", len(got))
-	}
-	if !bytes.Equal(got, testiso.BigData()[:2048]) {
-		t.Error("the bytes delivered are not the file's own")
+}
+
+// A hole that starts inside a payload, without a gap log: the reader delivers
+// the bytes before it and stops there.
+func TestRawSectorPayloadHoleLatches(t *testing.T) {
+	t.Parallel()
+	from := (testiso.BigLBA+1)*testiso.RawSectorSize + 576
+	_, fr := rawFile(t, [2]int{from, from + 512})
+	const have = 2048 + 576 - 16
+	for range 2 {
+		got, err := io.ReadAll(fr)
+		var sre *iso.SectorReadError
+		if !errors.As(err, &sre) || sre.N != 576-16 {
+			t.Fatalf("error = %v; want a *iso.SectorReadError with 560 bytes recovered", err)
+		}
+		if len(got) > 0 && !bytes.Equal(got, testiso.BigData()[:have]) {
+			t.Errorf("delivered %d bytes; want the file's first %d", len(got), have)
+		}
 	}
 }
 

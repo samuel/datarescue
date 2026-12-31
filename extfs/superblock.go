@@ -136,6 +136,12 @@ func parseSuperblock(buf []byte) (*Superblock, error) {
 	if sb.InodesPerGroup == 0 {
 		return nil, errors.New("extfs: superblock has zero InodesPerGroup")
 	}
+	// Each group has one block for each of its two bitmaps, with a bit per block
+	// and per inode.
+	if most := uint32(8*1024) << sb.LogBlockSize; sb.BlocksPerGroup > most || sb.InodesPerGroup > most {
+		return nil, fmt.Errorf("extfs: superblock has %d blocks and %d inodes per group, more than the %d a bitmap covers",
+			sb.BlocksPerGroup, sb.InodesPerGroup, most)
+	}
 	if sb.InodeSize == 0 || sb.InodeSize > 1024 {
 		return nil, fmt.Errorf("extfs: superblock has invalid InodeSize %d", sb.InodeSize)
 	}

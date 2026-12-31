@@ -123,6 +123,16 @@ type Reader struct {
 	rr       treeRR // the primary tree
 	jolietRR treeRR // the Joliet tree
 
+	// jolietLost is set when the Joliet root would not read and the primary one
+	// did.
+	jolietLost bool
+	names      NameSource
+
+	// The path tables of each tree, and what they held once read.
+	pathTables, jolietPathTables pathTableLocation
+	pathOnce                     [2]sync.Once
+	pathRecords                  [2][]pathRecord
+
 	// issues records damage found while opening the volume. Without it, a
 	// supplementary descriptor that could not be read would silently lose
 	// Joliet, leaving mangled 8.3 names with no explanation.
@@ -255,6 +265,7 @@ func (r *Reader) setJoliet(vd []byte) {
 	r.jolietRootLBA = extentLBA(root)
 	r.jolietRootSize = int64(binary.LittleEndian.Uint32(root[10:14]))
 	r.jolietRootTime = r.rootRecordTime(root, "Joliet")
+	r.jolietPathTables = parsePathTableLocation(vd)
 }
 
 // newReader assumes a sector size DataOffset accepts; every caller has already
@@ -362,6 +373,7 @@ func (r *Reader) init(pvd []byte) error {
 	r.rootLBA = extentLBA(rootRec)
 	r.rootSize = int64(binary.LittleEndian.Uint32(rootRec[10:14]))
 	r.rootTime = r.rootRecordTime(rootRec, "primary")
+	r.pathTables = parsePathTableLocation(pvd)
 
 	// Scan VDs at LBA 17, 18, … until the Set Terminator (type 0xFF), bounded so
 	// a missing terminator cannot run to the end of the image.
@@ -450,10 +462,24 @@ func (r *Reader) detectRockRidge() {
 				"the root directory sector could not be read, so Rock Ridge names are unavailable: %s", err))
 		}
 	}
-	if r.HasJoliet() {
-		// An unreadable Joliet root is reported by the walk that reads it.
-		r.jolietRR, _ = r.probeTree(r.jolietRootLBA)
+	if !r.HasJoliet() {
+		return
 	}
+	var err error
+	if r.jolietRR, err = r.probeTree(r.jolietRootLBA); err != nil && r.rootReadable() {
+		r.jolietLost = true
+		r.issues = append(r.issues, fmt.Sprintf(
+			"the Joliet root directory could not be read, so the names are from the primary tree: %s", err))
+	}
+}
+
+// rootReadable reports whether the primary tree can stand in for the Joliet one.
+func (r *Reader) rootReadable() bool {
+	if r.FromJoliet {
+		return false
+	}
+	_, err := r.ReadSector(r.rootLBA)
+	return err == nil
 }
 
 // probeTree reads one tree's root sector for Rock Ridge.
@@ -544,7 +570,50 @@ func (r *Reader) HasRockRidge() bool { return r.walkedRR().present }
 // one and the primary tree's Rock Ridge does not supply names: Rock Ridge
 // enriches the primary tree, while Joliet is a separate tree whose names are
 // better than 8.3 ones.
-func (r *Reader) UsesJoliet() bool { return r.HasJoliet() && (!r.rr.present || !r.rr.names) }
+func (r *Reader) UsesJoliet() bool {
+	switch r.names {
+	case NamesJoliet:
+		return true
+	case NamesRockRidge, NamesISO:
+		return false
+	case NamesAuto:
+	}
+	return r.HasJoliet() && !r.jolietLost && (!r.rr.present || !r.rr.names)
+}
+
+// NameSource chooses which of a disc's trees and names a Reader returns.
+type NameSource string
+
+// The values of NameSource.
+const (
+	NamesAuto      NameSource = ""
+	NamesJoliet    NameSource = "joliet"
+	NamesRockRidge NameSource = "rockridge"
+	NamesISO       NameSource = "iso" // the 8.3 names, with no Rock Ridge applied
+)
+
+// UseNames overrides the choice of names. It fails when the disc does not have
+// them. Call it before reading anything.
+func (r *Reader) UseNames(n NameSource) error {
+	switch n {
+	case NamesAuto:
+	case NamesJoliet:
+		if !r.HasJoliet() {
+			return errors.New("iso: the disc has no Joliet names")
+		}
+	case NamesRockRidge, NamesISO:
+		if r.FromJoliet {
+			return errors.New("iso: the primary volume descriptor is lost, so only Joliet names are available")
+		}
+		if n == NamesRockRidge && !r.rr.present {
+			return errors.New("iso: the disc has no Rock Ridge names")
+		}
+	default:
+		return fmt.Errorf("iso: unknown names %q; want joliet, rockridge or iso", n)
+	}
+	r.names = n
+	return nil
+}
 
 // Names reports where the names Walk returns come from: "Rock Ridge",
 // "Joliet" or "ISO 9660".
@@ -563,16 +632,17 @@ func (r *Reader) walkedRR() treeRR {
 	if r.UsesJoliet() {
 		return r.jolietRR
 	}
+	if r.names == NamesISO {
+		return treeRR{}
+	}
 	return r.rr
 }
 
 // ReadSector reads the 2048-byte user-data payload from lba.
 //
-// On a raw image the whole 2352-byte sector is read, so a hole anywhere in it
-// (the sync pattern or the ECC, not just the payload) fails the read. This is
-// deliberate, since an unrecovered header means the sector's identity cannot
-// be checked. As a result, a raw image reports more damage than a cooked one
-// of the same disc.
+// On a raw image a hole in the sync pattern or the header before the payload
+// fails the read, since the sector's identity cannot then be checked. A hole in
+// the EDC/ECC after it costs the payload nothing.
 func (r *Reader) ReadSector(lba int64) ([]byte, error) {
 	buf := make([]byte, r.sectorSize)
 	n, err := r.readSectorInto(lba, buf)
@@ -592,8 +662,8 @@ func (r *Reader) ReadSector(lba int64) ([]byte, error) {
 // from the count 288 bytes too long.
 func (r *Reader) readSectorInto(lba int64, buf []byte) (int, error) {
 	n, err := r.ra.ReadAt(buf, lba*int64(r.sectorSize))
-	if err != nil {
-		return min(max(n-r.dataOffset, 0), UserDataSize), fmt.Errorf("iso: read sector %d: %w", lba, err)
+	if n = min(max(n-r.dataOffset, 0), UserDataSize); err != nil && n < UserDataSize {
+		return n, fmt.Errorf("iso: read sector %d: %w", lba, err)
 	}
 	return UserDataSize, nil
 }

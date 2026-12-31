@@ -251,7 +251,7 @@ type ForkReader struct {
 	// resumes past the damage and splices later bytes in at the wrong file
 	// offset with nothing recording the gap.
 	err error
-	// buf holds one allocation block, and pos and held say what of it is still
+	// buf holds one allocation block or a piece of a large one, and pos and held say what of it is still
 	// to be delivered.
 	buf  []byte
 	pos  int
@@ -288,16 +288,19 @@ func (r *ForkReader) FillAt(l *ddrescue.GapLog, base int64) {
 	r.base, r.fill = base, l
 }
 
+// maxReadSize caps one read. On a large volume an allocation block can be
+// megabytes. It is a multiple of the logical block, so pieces stay aligned.
+const maxReadSize = 32 << 10
+
 // OpenFork returns a reader over one fork of one file.
 func (v *Volume) OpenFork(ref ForkRef) (*ForkReader, error) {
 	f, err := v.openFork(ref)
 	if err != nil {
 		return nil, err
 	}
-	blockSize := v.blockBytes()
 	return &ForkReader{
 		v: v, f: f, ranges: f.ranges(), total: f.size,
-		buf: make([]byte, blockSize),
+		buf: make([]byte, min(v.blockBytes(), maxReadSize)),
 	}, nil
 }
 
@@ -347,19 +350,20 @@ func (v *Volume) classifyTail(f *fork, ref ForkRef, truncated bool) forkTail {
 
 // Read delivers the fork's bytes.
 //
-// The medium is taken one allocation block at a time, aligned to the block, and
-// served out of the reader's own buffer. Reading whatever length the caller
+// The medium is taken one allocation block at a time, or maxReadSize of a larger
+// one, aligned to the block, and served out of the reader's own buffer. Reading whatever length the caller
 // asked for instead would put every retry at an arbitrary offset: the recovery
 // unit is the medium's sector, and a chunk that does not start on a sector
 // boundary reports a hole larger than the sector that was actually lost.
 func (r *ForkReader) Read(p []byte) (int, error) {
-	if r.err != nil {
-		return 0, r.err
-	}
-	if r.off >= r.total {
-		return 0, io.EOF
-	}
 	if r.held == 0 {
+		// Checked only once what the failed read did deliver has been handed on.
+		if r.err != nil {
+			return 0, r.err
+		}
+		if r.off >= r.total {
+			return 0, io.EOF
+		}
 		if r.idx >= len(r.ranges) {
 			return r.readTail(p)
 		}
@@ -377,11 +381,10 @@ func (r *ForkReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// fillBuf takes the next allocation block off the medium.
+// fillBuf takes the next piece off the medium.
 func (r *ForkReader) fillBuf() error {
 	rng := r.ranges[r.idx]
-	blockSize := int64(len(r.buf))
-	want := min(blockSize, rng.Length-r.within, r.total-r.off)
+	want := min(int64(len(r.buf)), rng.Length-r.within, r.total-r.off)
 	buf := r.buf[:want]
 
 	var n int

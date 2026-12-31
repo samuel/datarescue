@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -131,6 +132,8 @@ const (
 	DiagFSInfoUnreadable DiagnosticKind = "fsinfo_unreadable"
 	// DiagChainCopyFallback means one copy's chain was used in place of the other.
 	DiagChainCopyFallback DiagnosticKind = "chain_copy_fallback"
+	// DiagChainBroken means a chain is damaged past the file's recorded end.
+	DiagChainBroken DiagnosticKind = "chain_broken"
 	// DiagVFATName means a long filename entry was malformed.
 	DiagVFATName DiagnosticKind = "vfat_name"
 	// DiagVolumeSizeMismatch means the volume declares more sectors than the
@@ -411,12 +414,9 @@ func (t Table) Len() int { return len(t.Entries) }
 
 // Readable reports whether entry i came from a sector that was read.
 func (t Table) Readable(i uint32) bool {
-	for _, r := range t.Unreadable {
-		if i >= r.Start && i < r.End {
-			return false
-		}
-	}
-	return true
+	// The ranges are in increasing order.
+	n := sort.Search(len(t.Unreadable), func(k int) bool { return t.Unreadable[k].End > i })
+	return n == len(t.Unreadable) || i < t.Unreadable[n].Start
 }
 
 // UnreadableEntries returns how many entries were lost to unreadable sectors.
@@ -426,36 +426,6 @@ func (t Table) UnreadableEntries() int {
 		n += int(r.End - r.Start)
 	}
 	return n
-}
-
-func (t Table) Cluster(firstCluster uint32) ([]uint32, TableEntry, error) {
-	if firstCluster < 2 {
-		return nil, 0, fmt.Errorf("fat: cluster %d is reserved", firstCluster)
-	}
-	var ents []uint32
-	seen := make(map[uint32]struct{})
-	c := firstCluster
-	for {
-		if _, sn := seen[c]; sn {
-			return nil, 0, fmt.Errorf("fat: cluster %d in chain starting at %d loops", c, firstCluster)
-		}
-		seen[c] = struct{}{}
-		if int(c) >= len(t.Entries) {
-			// Not counted as one of the chain's clusters: a number past the
-			// table is not a cluster of this volume, and appending it makes
-			// every size derived from the chain one cluster too large.
-			return ents, TableEntry(c), fmt.Errorf("fat: cluster %d in chain starting at %d past end of table", c, firstCluster)
-		}
-		ents = append(ents, c)
-		if !t.Readable(c) {
-			return ents, 0, fmt.Errorf("fat: cluster %d in chain starting at %d lies in an unreadable region of the FAT", c, firstCluster)
-		}
-		e := t.Entries[c]
-		if e < 0x00000002 || e > 0x0FFFFFEF {
-			return ents, e, nil
-		}
-		c = uint32(e)
-	}
 }
 
 // Validate checks the table for structural problems. Entries 0 and 1 are
@@ -780,8 +750,8 @@ func (f *FAT) entryRanges(bad []ByteRange, nEntries int) []EntryRange {
 		switch f.Type {
 		case TypeFAT12:
 			// Entry n occupies the two bytes at n*3/2, so entries overlap.
-			start = (br.Start - 2) * 2 / 3
-			end = br.End*2/3 + 2
+			start = br.Start * 2 / 3
+			end = (br.End*2 + 2) / 3
 		case TypeFAT16:
 			start = br.Start / 2
 			end = (br.End + 1) / 2
@@ -1004,154 +974,21 @@ func (f *FAT) ReadClusterDirect(cluster uint32) ([]byte, error) {
 	return buf, nil
 }
 
-// MergedTable reconciles the FAT copies into one best-effort table: where the
-// copies disagree and one side is free (which includes an entry lost to a bad
-// sector, since those decode as zero) the other side wins, and copy 0 wins the
-// irreconcilable rest. An entry is unknown only when every copy lost it. The
-// result is cached.
-func (f *FAT) MergedTable() (Table, error) {
-	// merged is declared under mu; nothing this function calls takes it.
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.merged != nil {
-		return *f.merged, nil
-	}
-	if len(f.Tables) == 0 {
-		return Table{}, errors.New("fat: no FAT tables loaded")
-	}
-	if len(f.Tables) < 2 {
-		t := f.Tables[0]
-		f.merged = &t
-		return t, nil
-	}
-	conflicts, err := f.AnalyzeFATConflicts()
-	if err != nil {
-		return Table{}, err
-	}
-	t0, t1 := f.Tables[0], f.Tables[1]
-	merged := Table{Entries: slices.Clone(t0.Entries)}
-	for _, c := range conflicts {
-		if c.Mergeable {
-			merged.Entries[c.Cluster] = c.Resolved
-		}
-	}
-	for _, r := range t0.Unreadable {
-		for i := r.Start; i < r.End && int(i) < len(merged.Entries); i++ {
-			if t1.Readable(i) {
-				continue // copy 1 supplied a value for this entry
-			}
-			if n := len(merged.Unreadable); n > 0 && merged.Unreadable[n-1].End == i {
-				merged.Unreadable[n-1].End = i + 1
-				continue
-			}
-			merged.Unreadable = append(merged.Unreadable, EntryRange{Start: i, End: i + 1})
-		}
-	}
-	f.merged = &merged
-	return merged, nil
-}
-
-// resolveClusterChain returns the ordered cluster list for a chain, using the
-// FAT copy that ChainPolicy selects.
-func (f *FAT) resolveClusterChain(cluster uint32) ([]uint32, error) {
-	if len(f.Tables) == 0 {
-		return nil, errors.New("fat: no FAT tables loaded")
-	}
-	clusters, finalEntry, err := f.chainByPolicy(cluster)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case finalEntry == TableEntryBadSector:
-		return nil, fmt.Errorf("fat: cluster chain starting at %d has bad sectors", cluster)
-	case finalEntry >= TableEntryEOC8:
-		// valid end of chain
-	default:
-		return nil, fmt.Errorf("fat: cluster chain starting at %d has invalid endpoint %08x", cluster, finalEntry)
-	}
-	return clusters, nil
-}
-
-func (f *FAT) chainByPolicy(cluster uint32) ([]uint32, TableEntry, error) {
-	switch f.ChainPolicy {
-	case ChainPolicyCopy0:
-		return f.Tables[0].Cluster(cluster)
-	case ChainPolicyCopy1:
-		if len(f.Tables) < 2 {
-			return nil, 0, errors.New("fat: FAT copy 1 was not loaded")
-		}
-		return f.Tables[1].Cluster(cluster)
-	case ChainPolicyBestEffort:
-		t, err := f.MergedTable()
-		if err != nil {
-			return nil, 0, err
-		}
-		return t.Cluster(cluster)
-	default:
-		return f.strictChain(cluster)
-	}
-}
-
-// strictChain walks the chain in both copies and requires them to agree. One
-// copy holding a structurally invalid chain, or no end-of-chain marker, is
-// resolved in favor of the other; a genuine disagreement is an error, which
-// another ChainPolicy can override.
-func (f *FAT) strictChain(cluster uint32) ([]uint32, TableEntry, error) {
-	clusters, finalEntry, err := f.Tables[0].Cluster(cluster)
-	var clusters1 []uint32
-	var finalEntry1 TableEntry
-	var err1 error
-	if len(f.Tables) > 1 {
-		clusters1, finalEntry1, err1 = f.Tables[1].Cluster(cluster)
-	} else {
-		clusters1, finalEntry1, err1 = clusters, finalEntry, err
-	}
-	if err != nil && err1 != nil {
-		return nil, 0, err
-	}
-	if err == nil && err1 != nil {
-		f.diag(DiagChainCopyFallback, "fat: table 1 has an invalid chain for cluster %d, using table 0: %s", cluster, err1)
-		clusters1 = clusters
-		finalEntry1 = finalEntry
-	} else if err != nil && err1 == nil {
-		f.diag(DiagChainCopyFallback, "fat: table 0 has an invalid chain for cluster %d, using table 1: %s", cluster, err)
-		clusters = clusters1
-		finalEntry = finalEntry1
-	}
-	if finalEntry == 0 && finalEntry1 >= TableEntryEOC8 {
-		f.diag(DiagChainCopyFallback, "fat: table 1 has the end-of-chain marker for cluster %d (%02x), using table 1", cluster, finalEntry1)
-		finalEntry = finalEntry1
-		clusters = clusters1
-	} else if finalEntry >= TableEntryEOC8 && finalEntry1 == 0 {
-		f.diag(DiagChainCopyFallback, "fat: table 0 has the end-of-chain marker for cluster %d (%02x), using table 0", cluster, finalEntry)
-		finalEntry1 = finalEntry
-		clusters1 = clusters
-	}
-	if len(clusters1) != len(clusters) || finalEntry1 != finalEntry {
-		return nil, 0, fmt.Errorf("mismatched fat at cluster %d (%d != %d || %x != %x); a --fat-policy override can pick a copy",
-			cluster, len(clusters), len(clusters1), finalEntry, finalEntry1)
-	}
-	for i, e := range clusters {
-		if clusters1[i] != e {
-			return nil, 0, fmt.Errorf("mismatched fat at cluster %d offset %d; a --fat-policy override can pick a copy", cluster, i)
-		}
-	}
-	return clusters, finalEntry, nil
-}
-
 // ReadClusterChain reads the whole chain starting at cluster into one buffer.
 // A positive expectedSize stops the read once enough clusters to cover it have
 // been read, which bounds the allocation when a corrupt chain runs long; pass a
-// negative value for the full chain.
+// negative value for the full chain. A broken chain returns the data of the
+// clusters that are known along with the error, unless they already cover
+// expectedSize.
 func (f *FAT) ReadClusterChain(cluster uint32, expectedSize int64) ([]byte, error) {
-	clusters, err := f.resolveClusterChain(cluster)
-	if err != nil {
-		return nil, err
+	clusters, chainErr := f.resolveClusterChain(cluster)
+	if chainErr != nil && len(clusters) == 0 {
+		return nil, chainErr
 	}
 	if expectedSize > 0 {
-		need := (expectedSize + int64(f.ClusterSize) - 1) / int64(f.ClusterSize)
-		if need < int64(len(clusters)) {
+		if need := f.clustersFor(expectedSize); need <= int64(len(clusters)) {
 			clusters = clusters[:need]
+			chainErr = nil
 		}
 	}
 	// A chain cannot hold more than the data region it lives in.
@@ -1170,7 +1007,12 @@ func (f *FAT) ReadClusterChain(cluster uint32, expectedSize int64) ([]byte, erro
 			return buf[:i*f.ClusterSize+n], &ClusterReadError{Cluster: c, N: n, Err: err}
 		}
 	}
-	return buf, nil
+	return buf, chainErr
+}
+
+// clustersFor is how many clusters size bytes take.
+func (f *FAT) clustersFor(size int64) int64 {
+	return (size + int64(f.ClusterSize) - 1) / int64(f.ClusterSize)
 }
 
 type Reader struct {
@@ -1188,6 +1030,14 @@ type Reader struct {
 	// after it. It is safe only because the log records exactly where the zeros
 	// are and is written out beside the recovered data.
 	fill *ddrescue.GapLog
+	// chainErr is why the clusters stop before the end of the data, or nil when
+	// they cover all of it.
+	chainErr error
+	// openEnded means the size came from the clusters rather than from a
+	// recorded length, so data past a broken chain is missing and unmeasured.
+	openEnded bool
+	// pastChain is set once the clusters have run out and the rest is zeros.
+	pastChain bool
 	// err is latched once a cluster fails. The reader does not advance past a
 	// failed cluster, so without this a partial cluster would be delivered and
 	// then re-read on every subsequent call.
@@ -1205,6 +1055,10 @@ func (r *Reader) Fill(l *ddrescue.GapLog) {
 	l.Limit(r.total)
 	r.fill = l
 }
+
+// ChainErr returns why the file's cluster chain does not cover its size, or nil
+// when it does. The reader still delivers the clusters that are known.
+func (r *Reader) ChainErr() error { return r.chainErr }
 
 func (r *Reader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -1224,7 +1078,23 @@ func (r *Reader) Read(p []byte) (int, error) {
 			return 0, r.err
 		}
 		if r.currentIndex >= len(r.clusters) {
-			return 0, io.EOF
+			// The rest of the file is in clusters nothing names. Its length is
+			// known from the size the directory records, unless that is more
+			// than the volume can hold.
+			if !r.fill.Filling() || r.total > r.f.dataRegionBytes() {
+				r.err = r.chainErr
+				if r.err == nil {
+					r.err = io.ErrUnexpectedEOF
+				}
+				return 0, r.err
+			}
+			if !r.pastChain {
+				r.pastChain = true
+				r.fill.Add(r.total-r.size, r.size, r.chainErr)
+				clear(r.buf)
+			}
+			r.left = r.buf
+			continue
 		}
 		cluster := r.clusters[r.currentIndex]
 		off, err := r.f.ClusterOffset(cluster)
@@ -1267,7 +1137,23 @@ func (r *Reader) Read(p []byte) (int, error) {
 		r.currentIndex++
 		r.left = r.buf
 	}
+	if r.openEnded && r.chainErr != nil {
+		return 0, r.chainErr
+	}
 	return 0, io.EOF
+}
+
+// newReader returns a Reader over size bytes held by the clusters. chainErr is
+// why the clusters stop where they do, and nil when they reach a proper end.
+func (f *FAT) newReader(clusters []uint32, size int64, chainErr error) *Reader {
+	return &Reader{
+		f:        f,
+		size:     size,
+		total:    size,
+		clusters: clusters,
+		chainErr: chainErr,
+		buf:      make([]byte, f.ClusterSize),
+	}
 }
 
 // OpenClusterChain returns a Reader over the chain starting at cluster, bounded
@@ -1278,28 +1164,37 @@ func (r *Reader) Read(p []byte) (int, error) {
 // resolves to no chain at all ("cluster 0 is reserved"), and one that carries a
 // stale pointer would otherwise stream a cluster of whatever now lives there as
 // if it were the file's data.
+//
+// A chain that is broken, or too short for expectedSize, still opens as long as
+// one of its clusters is known. The reader delivers those and then fails, or
+// fills the rest when it has a log to record that in.
 func (f *FAT) OpenClusterChain(cluster uint32, expectedSize int64) (*Reader, error) {
 	if expectedSize == 0 {
 		return &Reader{f: f, buf: make([]byte, f.ClusterSize)}, nil
 	}
 	clusters, err := f.resolveClusterChain(cluster)
-	if err != nil {
+	if err != nil && len(clusters) == 0 {
 		return nil, err
 	}
-	size := int64(len(clusters) * f.ClusterSize)
-	if expectedSize > 0 && size < expectedSize {
-		return nil, fmt.Errorf("fat: expected cluster chain start at %d to be of size %d but got %d", cluster, expectedSize, size)
+	held := int64(len(clusters)) * int64(f.ClusterSize)
+	if expectedSize < 0 {
+		r := f.newReader(clusters, held, err)
+		r.openEnded = true
+		return r, nil
 	}
-	if expectedSize > 0 {
-		size = expectedSize
+	switch {
+	case expectedSize <= held:
+		// The break is past the file's last byte, so all of it can be read. The
+		// chain is still damaged, and one marked free may hold other data.
+		if err != nil {
+			f.diag(DiagChainBroken, "%s; the clusters before that cover the file's size", err)
+			err = nil
+		}
+	case err == nil:
+		err = fmt.Errorf("fat: the cluster chain starting at %d holds %d bytes of a file of %d",
+			cluster, held, expectedSize)
 	}
-	return &Reader{
-		f:        f,
-		size:     size,
-		total:    size,
-		clusters: clusters,
-		buf:      make([]byte, f.ClusterSize),
-	}, nil
+	return f.newReader(clusters, expectedSize, err), nil
 }
 
 // DirEntrySize is the on-disk size of one directory entry. Entries never span a
@@ -1356,15 +1251,37 @@ func (f *FAT) readRawDirectory(firstCluster uint32) ([]RawDirectoryEntry, []Byte
 	if raw == nil {
 		return nil, nil, readErr
 	}
-	dir := make([]RawDirectoryEntry, len(raw)/DirEntrySize)
-	if err := binary.Read(bytes.NewReader(raw), binary.LittleEndian, &dir); err != nil {
-		return dir, nil, err
-	}
-	if readErr != nil {
+	dir := decodeRawEntries(raw)
+	if len(lost) > 0 {
 		return dir, lost, &DirReadError{Lost: lost, Err: readErr}
 	}
-	return dir, nil, nil
+	return dir, nil, readErr
 }
+
+// decodeRawEntries splits a directory's bytes into entries.
+func decodeRawEntries(raw []byte) []RawDirectoryEntry {
+	dir := make([]RawDirectoryEntry, len(raw)/DirEntrySize)
+	for i := range dir {
+		e := raw[i*DirEntrySize:]
+		d := &dir[i]
+		copy(d.Name[:], e)
+		copy(d.Extension[:], e[8:])
+		d.Attribute, d.Reserved, d.CreatedTime10MS = e[0x0B], e[0x0C], e[0x0D]
+		d.CreatedTime = binary.LittleEndian.Uint16(e[0x0E:])
+		d.CreatedDate = binary.LittleEndian.Uint16(e[0x10:])
+		d.LastAccessDate = binary.LittleEndian.Uint16(e[0x12:])
+		d.FirstClusterHigh = binary.LittleEndian.Uint16(e[0x14:])
+		d.LastModifiedTime = binary.LittleEndian.Uint16(e[0x16:])
+		d.LastModifiedDate = binary.LittleEndian.Uint16(e[0x18:])
+		d.FirstCluster = binary.LittleEndian.Uint16(e[0x1A:])
+		d.FileSize = binary.LittleEndian.Uint32(e[0x1C:])
+	}
+	return dir
+}
+
+// maxDirBytes is the most a directory can take up: the format allows 65,536
+// entries.
+const maxDirBytes = 65536 * DirEntrySize
 
 // readDirectoryData reads a directory's bytes sector by sector, zeroing what
 // would not read and reporting where. A nil buffer means nothing of the
@@ -1390,13 +1307,43 @@ func (f *FAT) readDirectoryData(firstCluster uint32) ([]byte, []ByteRange, error
 		}
 		return raw, lost, err
 	}
-	clusters, err := f.resolveClusterChain(firstCluster)
-	if err != nil {
-		return nil, nil, err
+	clusters, chainErr := f.resolveClusterChain(firstCluster)
+	if chainErr != nil {
+		if len(clusters) == 0 {
+			return nil, nil, chainErr
+		}
+		// The clusters that are known still hold entries. The first may have
+		// been given to another file since, which its own "." entry rules out.
+		isRoot := f.Type == TypeFAT32 && firstCluster == f.RootCluster
+		if !isRoot && !f.startsDirectory(firstCluster) {
+			return nil, nil, chainErr
+		}
+		chainErr = fmt.Errorf("fat: only the first %d cluster(s) of the directory are known: %w", len(clusters), chainErr)
+	}
+	if most := max(maxDirBytes/f.ClusterSize, 1); len(clusters) > most {
+		if chainErr == nil {
+			chainErr = fmt.Errorf("fat: the directory's chain holds %d clusters, more than a directory can fill; the first %d were read",
+				len(clusters), most)
+		}
+		clusters = clusters[:most]
 	}
 	if err := f.checkChainFits(firstCluster, len(clusters)); err != nil {
 		return nil, nil, err
 	}
+	raw, lost, err := f.readDirClusters(clusters)
+	switch {
+	case err == nil:
+		err = chainErr
+	case chainErr != nil:
+		err = fmt.Errorf("%w; %w", err, chainErr)
+	}
+	return raw, lost, err
+}
+
+// readDirClusters reads a directory's clusters sector by sector, the way
+// readDirectoryData describes. It reads no more than a directory can fill.
+func (f *FAT) readDirClusters(clusters []uint32) ([]byte, []ByteRange, error) {
+	clusters = clusters[:min(len(clusters), max(maxDirBytes/f.ClusterSize, 1))]
 	raw := make([]byte, len(clusters)*f.ClusterSize)
 	var lost []ByteRange
 	var firstErr error
@@ -1440,21 +1387,14 @@ func (f *FAT) ReadDirectory(firstCluster uint32, filter bool) ([]*DirectoryEntry
 func (f *FAT) ReadDirectoryDirect(cluster uint32, filter bool) ([]*DirectoryEntry, error) {
 	// A short read still yields the head of the cluster; parse what arrived.
 	data, readErr := f.ReadClusterDirect(cluster)
-	nEntries := len(data) / DirEntrySize
-	rawDir := make([]RawDirectoryEntry, nEntries)
-	if err := binary.Read(bytes.NewReader(data), binary.LittleEndian, &rawDir); err != nil {
-		return nil, err
-	}
-	return f.processRawDirectory(rawDir, nil, filter), readErr
+	return f.processRawDirectory(decodeRawEntries(data), nil, filter), readErr
 }
 
 // processRawDirectory decodes the raw entries. lost lists the byte ranges that
 // were never read: those entries are all zeros, which would otherwise read as
 // the end of the directory and stop the parse at the damage.
 func (f *FAT) processRawDirectory(rawDir []RawDirectoryEntry, lost []ByteRange, filter bool) []*DirectoryEntry {
-	var vfatName string
-	var vfatChecksum byte
-	var vfatSeq byte
+	var long longName
 	var dir []*DirectoryEntry
 	for i, e := range rawDir {
 		if inRanges(lost, i*DirEntrySize) {
@@ -1462,8 +1402,7 @@ func (f *FAT) processRawDirectory(rawDir []RawDirectoryEntry, lost []ByteRange, 
 			// end-of-directory marker. Any long-name sequence it was part of is
 			// abandoned rather than joined across the hole into a name the
 			// volume never held.
-			vfatName = ""
-			vfatSeq = 0
+			long.reset()
 			continue
 		}
 		if e.Name[0] == 0 {
@@ -1471,65 +1410,38 @@ func (f *FAT) processRawDirectory(rawDir []RawDirectoryEntry, lost []ByteRange, 
 		}
 		// Deleted
 		if filter && e.Name[0] == DeletedDirectoryEntryMarker {
+			long.reset()
 			continue
 		}
 		// On FAT12/FAT16 a zero start cluster separates a real LFN entry from a
 		// pending-delete file, which also carries the 0x0F attribute.
 		if e.Attribute == 0x0f && e.FirstCluster == 0 {
-			// VFAT
-			switch seq := e.Name[0] & 0x3F; {
-			case e.Name[0]&0x40 != 0:
-				// Last logical / first physical LFN entry: start a new sequence.
-				vfatName = ""
-				vfatSeq = seq
-			case vfatSeq == 0 || seq != vfatSeq-1:
-				f.diag(DiagVFATName, "fat: unexpected VFAT sequence number %d (expected %d)", seq, vfatSeq-1)
-				vfatName = ""
-				vfatSeq = 0
-				continue
-			default:
-				vfatSeq = seq
+			if !long.add(&e) {
+				f.diag(DiagVFATName, "fat: long name entry with sequence byte 0x%02x does not follow the one before it", e.Name[0])
 			}
-			name := []rune{
-				rune(e.Name[1]) | (rune(e.Name[2]) << 8),
-				rune(e.Name[3]) | (rune(e.Name[4]) << 8),
-				rune(e.Name[5]) | (rune(e.Name[6]) << 8),
-				rune(e.Name[7]) | (rune(e.Extension[0]) << 8),
-				rune(e.Extension[1]) | (rune(e.Extension[2]) << 8),
-				rune(e.CreatedTime),
-				rune(e.CreatedDate),
-				rune(e.LastAccessDate),
-				rune(e.FirstClusterHigh),
-				rune(e.LastModifiedTime),
-				rune(e.LastModifiedDate),
-				rune(e.FileSize & 0xffff),
-				rune(e.FileSize >> 16),
-			}
-			// 0xFFFF is the LFN spec's padding; a truncated chain or a
-			// formatter that does not zero its tail leaves it as garbage.
-			for i, r := range name {
-				if r == 0 || r == 0xFFFF {
-					name = name[:i]
-					break
-				}
-			}
-			vfatName = string(name) + vfatName
-			vfatChecksum = e.CreatedTime10MS
 		} else {
-			// A deleted entry's first name byte is overwritten with 0xE5, which
-			// invalidates the LFN checksum, so skip the check for those.
-			if vfatName != "" && e.Name[0] != DeletedDirectoryEntryMarker && vfatChecksum != e.NameChecksum() {
-				f.diag(DiagVFATName, "fat: invalid VFAT checksum for short name %q", strings.TrimSpace(string(e.Name[:])))
-				vfatName = ""
-			}
-			shortName := strings.TrimSpace(string(e.Name[:]))
-			ext := strings.TrimSpace(string(e.Extension[:]))
-			if ext != "" {
-				shortName += "." + ext
-			}
+			deleted := e.Name[0] == DeletedDirectoryEntryMarker
+			shortName := e.shortName(0)
 			name := shortName
-			if vfatName != "" {
-				name = vfatName
+			if !long.empty() {
+				switch first := e.firstByteFor(long.checksum); {
+				case deleted && long.deleted:
+					// The long name's checksum gives back the first character
+					// the deletion overwrote. One that no name could begin with
+					// means the long name was another file's.
+					if validShortNameByte(first) {
+						shortName = e.shortName(first)
+						name = long.String()
+					}
+				case long.deleted:
+					// Left by a file whose own entry has been reused.
+				case deleted || long.checksum != e.NameChecksum():
+					f.diag(DiagVFATName, "fat: invalid VFAT checksum for short name %q", shortName)
+				case !long.whole():
+					f.diag(DiagVFATName, "fat: the long name of %q is missing its first part", shortName)
+				default:
+					name = long.String()
+				}
 			}
 			firstCluster := uint32(e.FirstCluster)
 			if f.Type == TypeFAT32 {
@@ -1543,7 +1455,7 @@ func (f *FAT) processRawDirectory(rawDir []RawDirectoryEntry, lost []ByteRange, 
 			dir = append(dir, &DirectoryEntry{
 				Name:         name,
 				ShortName:    shortName,
-				Deleted:      e.Name[0] == DeletedDirectoryEntryMarker,
+				Deleted:      deleted,
 				ReadOnly:     e.Attribute&DirectoryEntryAttributeReadOnly != 0,
 				Hidden:       e.Attribute&DirectoryEntryAttributeHidden != 0,
 				System:       e.Attribute&DirectoryEntryAttributeSystem != 0,
@@ -1556,7 +1468,7 @@ func (f *FAT) processRawDirectory(rawDir []RawDirectoryEntry, lost []ByteRange, 
 				LastModified: decodeFATDateTime(e.LastModifiedDate, e.LastModifiedTime, 0, 0),
 				LastAccessed: decodeFATDate(e.LastAccessDate),
 			})
-			vfatName = ""
+			long.reset()
 		}
 	}
 	return dir
@@ -1710,9 +1622,20 @@ func (f *FAT) Walk(fn WalkFunc) ([]WalkIssue, error) {
 	return w.issues, err
 }
 
+// WalkDeleted is Walk with deleted entries included, their Deleted field set.
+// A deleted directory is descended into while its first cluster is still free
+// and still holds it. Only that cluster can be read, since deleting the
+// directory freed its chain.
+func (f *FAT) WalkDeleted(fn WalkFunc) ([]WalkIssue, error) {
+	w := &walker{f: f, fn: fn, deleted: true, visited: make(map[uint32]struct{})}
+	err := w.walk("", 0)
+	return w.issues, err
+}
+
 type walker struct {
 	f       *FAT
 	fn      WalkFunc
+	deleted bool
 	visited map[uint32]struct{}
 	issues  []WalkIssue
 }
@@ -1726,7 +1649,33 @@ func (w *walker) walk(path string, cluster uint32) error {
 		return nil
 	}
 	w.visited[cluster] = struct{}{}
-	dir, err := w.f.ReadDirectory(cluster, true)
+	dir, err := w.f.ReadDirectory(cluster, !w.deleted)
+	return w.entries(path, dir, err, false)
+}
+
+// deletedDir lists the first cluster of a deleted directory, if nothing has
+// been written over it.
+func (w *walker) deletedDir(path string, cluster uint32) error {
+	if _, ok := w.visited[cluster]; ok {
+		return nil
+	}
+	t, err := w.f.MergedTable()
+	if err != nil {
+		return err
+	}
+	if cluster < 2 || int64(cluster) >= int64(t.Len()) || !t.Readable(cluster) ||
+		t.Entries[cluster] != TableEntryFree || !w.f.startsDirectory(cluster) {
+		return nil
+	}
+	w.visited[cluster] = struct{}{}
+	dir, err := w.f.ReadDirectoryDirect(cluster, false)
+	return w.entries(path, dir, err, true)
+}
+
+// entries reports a directory's entries and descends into its subdirectories.
+// err is what reading the directory returned; gone means it was deleted, and
+// everything in it with it.
+func (w *walker) entries(path string, dir []*DirectoryEntry, err error, gone bool) error {
 	// Drained here, against the directory that produced them, and before fn is
 	// called for the first entry.
 	for _, d := range w.f.Diagnostics() {
@@ -1747,10 +1696,15 @@ func (w *walker) walk(path string, cluster uint32) error {
 		if path != "" {
 			entryPath = path + "/" + e.Name
 		}
+		e.Deleted = e.Deleted || gone
 		if err := w.fn(entryPath, e); err != nil {
 			return err
 		}
-		if e.Subdirectory {
+		if e.Subdirectory && e.Deleted {
+			if err := w.deletedDir(entryPath, e.FirstCluster); err != nil {
+				return err
+			}
+		} else if e.Subdirectory {
 			if err := w.walk(entryPath, e.FirstCluster); err != nil {
 				return err
 			}
@@ -1788,13 +1742,7 @@ func (f *FAT) OpenContiguousChain(startCluster, count uint32, size int64) (*Read
 	if size <= 0 || size > totalSize {
 		size = totalSize
 	}
-	return &Reader{
-		f:        f,
-		size:     size,
-		total:    size,
-		clusters: clusters,
-		buf:      make([]byte, f.ClusterSize),
-	}, nil
+	return f.newReader(clusters, size, nil), nil
 }
 
 // AllocationSummary describes how the data clusters in the volume are used.
@@ -1804,15 +1752,17 @@ type AllocationSummary struct {
 	Bad       uint32 // FAT entry == TableEntryBadSector
 	Reachable uint32 // allocated and reachable from the directory tree
 	Orphaned  uint32 // allocated but not reachable from the directory tree
+	Unknown   uint32 // FAT entry unreadable in every copy
 }
 
-// AllocationSummary scans the FAT table and directory tree to report how every
-// data cluster is used.
+// AllocationSummary scans the merged FAT and the directory tree to report how
+// every data cluster is used.
 func (f *FAT) AllocationSummary() (AllocationSummary, error) {
-	if len(f.Tables) == 0 {
-		return AllocationSummary{}, errors.New("fat: no FAT tables loaded")
+	t, err := f.MergedTable()
+	if err != nil {
+		return AllocationSummary{}, err
 	}
-	reachable, err := f.buildReachableSet()
+	reachable, err := f.buildReachableSet(t)
 	if err != nil {
 		return AllocationSummary{}, err
 	}
@@ -1821,7 +1771,7 @@ func (f *FAT) AllocationSummary() (AllocationSummary, error) {
 	// the volume does not have.
 	last := f.lastDataCluster()
 	var s AllocationSummary
-	for i, e := range f.Tables[0].Entries {
+	for i, e := range t.Entries {
 		if i < 2 {
 			continue
 		}
@@ -1829,17 +1779,19 @@ func (f *FAT) AllocationSummary() (AllocationSummary, error) {
 			break
 		}
 		s.Total++
-		switch e {
-		case TableEntryFree:
-			s.Free++
-		case TableEntryBadSector:
+		c := uint32(i) //nolint:gosec // a table has at most 2^28 entries
+		_, reached := reachable[c]
+		switch {
+		case e == TableEntryBadSector:
 			s.Bad++
+		case !t.Readable(c):
+			s.Unknown++
+		case e == TableEntryFree:
+			s.Free++
+		case reached:
+			s.Reachable++
 		default:
-			if _, ok := reachable[uint32(i)]; ok {
-				s.Reachable++
-			} else {
-				s.Orphaned++
-			}
+			s.Orphaned++
 		}
 	}
 	return s, nil
@@ -1857,7 +1809,9 @@ type FATConflict struct {
 }
 
 // AnalyzeFATConflicts compares the two FAT table copies and returns one
-// FATConflict per differing cluster. It fails if only one copy was loaded.
+// FATConflict per differing cluster. An entry either copy lost to a bad sector
+// is not a conflict, and neither are two different end-of-chain markers. It
+// fails if only one copy was loaded.
 func (f *FAT) AnalyzeFATConflicts() ([]FATConflict, error) {
 	if len(f.Tables) < 2 {
 		return nil, errors.New("fat: fewer than 2 FAT tables loaded")
@@ -1867,7 +1821,7 @@ func (f *FAT) AnalyzeFATConflicts() ([]FATConflict, error) {
 	var conflicts []FATConflict
 	for i := range n {
 		e0, e1 := t0.Entries[i], t1.Entries[i]
-		if e0 == e1 {
+		if sameEntry(e0, e1) || !t0.Readable(uint32(i)) || !t1.Readable(uint32(i)) {
 			continue
 		}
 		c := FATConflict{Cluster: uint32(i), Table0: e0, Table1: e1}
@@ -1908,26 +1862,27 @@ type EntryIssue struct {
 // CheckDirectoryEntries walks the reachable directory tree and returns an
 // EntryIssue for every file entry whose cluster allocation disagrees with the FAT.
 func (f *FAT) CheckDirectoryEntries() ([]EntryIssue, error) {
-	if len(f.Tables) == 0 {
-		return nil, errors.New("fat: no FAT tables loaded")
+	t, err := f.MergedTable()
+	if err != nil {
+		return nil, err
 	}
 	var issues []EntryIssue
 	// Walk collects its own directory issues; the caller reports those once, so
 	// they are not folded into the entry issues here.
-	_, err := f.Walk(func(path string, e *DirectoryEntry) error {
+	_, err = f.Walk(func(path string, e *DirectoryEntry) error {
 		if e.Subdirectory || e.FirstCluster == 0 {
 			return nil
 		}
-		if int(e.FirstCluster) >= f.Tables[0].Len() {
+		if int(e.FirstCluster) >= t.Len() {
 			issues = append(issues, EntryIssue{
 				Path:      path,
 				Entry:     e,
 				IssueKind: IssueChainCorrupt,
-				Detail:    fmt.Sprintf("first cluster %d past end of FAT (%d entries)", e.FirstCluster, f.Tables[0].Len()),
+				Detail:    fmt.Sprintf("first cluster %d past end of FAT (%d entries)", e.FirstCluster, t.Len()),
 			})
 			return nil
 		}
-		if f.Tables[0].Entries[e.FirstCluster] == TableEntryFree {
+		if t.Readable(e.FirstCluster) && t.Entries[e.FirstCluster] == TableEntryFree {
 			issues = append(issues, EntryIssue{
 				Path:      path,
 				Entry:     e,
@@ -1936,7 +1891,10 @@ func (f *FAT) CheckDirectoryEntries() ([]EntryIssue, error) {
 			})
 			return nil
 		}
-		clusters, _, chainErr := f.Tables[0].Cluster(e.FirstCluster)
+		clusters, final, chainErr := t.Cluster(e.FirstCluster)
+		if chainErr == nil {
+			chainErr = chainEnd(e.FirstCluster, final)
+		}
 		if chainErr != nil {
 			issues = append(issues, EntryIssue{
 				Path:      path,
@@ -1961,229 +1919,6 @@ func (f *FAT) CheckDirectoryEntries() ([]EntryIssue, error) {
 		return nil
 	})
 	return issues, err
-}
-
-// OrphanChain describes a cluster chain allocated in the FAT but not reachable
-// from any directory entry in the directory tree.
-type OrphanChain struct {
-	StartCluster uint32
-	Clusters     []uint32
-	// Size is the raw on-disk byte count, len(Clusters) × ClusterSize.
-	Size int64
-	// LooksLikeDir is true when the chain parsed as a directory containing ".";
-	// Entries is then populated.
-	LooksLikeDir bool
-	Entries      []*DirectoryEntry
-}
-
-// FindOrphans returns the cluster chains that are allocated in the FAT but not
-// reachable from the root directory. Orphans that parse as directories are
-// followed, so chains reachable only from another orphan are also returned.
-func (f *FAT) FindOrphans() ([]*OrphanChain, error) {
-	if len(f.Tables) == 0 {
-		return nil, errors.New("fat: no FAT tables loaded")
-	}
-
-	// Step 1: mark all clusters reachable from the directory tree.
-	reachable, err := f.buildReachableSet()
-	if err != nil {
-		return nil, err
-	}
-
-	t := f.Tables[0]
-
-	// Build set of clusters pointed to by some FAT entry (they're mid-chain,
-	// not heads, so we skip them when looking for orphan starts).
-	// Entries 0 and 1 are reserved and hold the media descriptor and volume
-	// flags, so their values are not cluster pointers.
-	pointed := make(map[uint32]struct{}, t.Len())
-	for i, e := range t.Entries {
-		if i >= 2 && e >= 2 && e <= 0x0FFFFFEF {
-			pointed[uint32(e)] = struct{}{}
-		}
-	}
-
-	// Step 2: collect orphan chain heads.
-	orphanClusters := make(map[uint32]struct{})
-	var orphans []*OrphanChain
-
-	// The entries past the last real cluster are the table's own slack, not
-	// clusters: a chain running into them has no data region to read, and
-	// counting them inflates the orphan's size with bytes the volume does not
-	// have. AllocationSummary is bounded the same way, so the two agree on
-	// what "orphaned" adds up to.
-	last := f.lastDataCluster()
-
-	addOrphan := func(startCluster uint32) {
-		clusters, _, _ := t.Cluster(startCluster)
-		for i, cl := range clusters {
-			if int64(cl) > last {
-				clusters = clusters[:i]
-				break
-			}
-		}
-		if len(clusters) == 0 {
-			return
-		}
-		for _, cl := range clusters {
-			orphanClusters[cl] = struct{}{}
-		}
-		orphans = append(orphans, &OrphanChain{
-			StartCluster: startCluster,
-			Clusters:     clusters,
-			Size:         int64(len(clusters)) * int64(f.ClusterSize),
-		})
-	}
-
-	for i := 2; i < t.Len() && int64(i) <= last; i++ {
-		c := uint32(i)
-		if _, ok := reachable[c]; ok {
-			continue
-		}
-		if _, ok := pointed[c]; ok {
-			continue
-		}
-		if !t.Readable(c) {
-			continue // unknown entry: not evidence of an orphan chain
-		}
-		e := t.Entries[c]
-		if e == TableEntryFree || e == TableEntryBadSector || e == TableEntryReserved1 {
-			continue
-		}
-		addOrphan(c)
-	}
-
-	// Step 3: explore orphan chains that look like directories, discovering
-	// further orphans they reference. Iterate until no new orphan is added.
-	//
-	// examined keeps this from being O(passes × chains). Without it, every pass
-	// re-reads and re-parses every chain that has not turned out to be a
-	// directory, which on damaged media spends the drive's retry budget again
-	// each time and appends the parse's diagnostics again.
-	examined := make(map[uint32]struct{}, len(orphans))
-	for changed := true; changed; {
-		changed = false
-		for _, o := range orphans {
-			if o.LooksLikeDir {
-				continue
-			}
-			if _, done := examined[o.StartCluster]; done {
-				continue
-			}
-			examined[o.StartCluster] = struct{}{}
-			data, err := f.readChainData(o.Clusters)
-			if err != nil {
-				continue
-			}
-			entries := f.tryParseAsDirectory(data)
-			if len(entries) == 0 {
-				continue
-			}
-			var hasDot bool
-			for _, e := range entries {
-				if e.ShortName == "." {
-					hasDot = true
-					break
-				}
-			}
-			if !hasDot {
-				continue
-			}
-			o.LooksLikeDir = true
-			o.Entries = entries
-
-			for _, e := range entries {
-				if e.FirstCluster < 2 || e.Name == "." || e.Name == ".." {
-					continue
-				}
-				if _, ok := reachable[e.FirstCluster]; ok {
-					continue
-				}
-				if _, ok := orphanClusters[e.FirstCluster]; ok {
-					continue
-				}
-				addOrphan(e.FirstCluster)
-				changed = true
-			}
-		}
-	}
-
-	return orphans, nil
-}
-
-// buildReachableSet returns every cluster reachable from the root directory.
-func (f *FAT) buildReachableSet() (map[uint32]struct{}, error) {
-	reachable := make(map[uint32]struct{})
-	if f.Type == TypeFAT32 && f.RootCluster >= 2 {
-		f.markChainReachable(reachable, f.RootCluster)
-	}
-	_, err := f.Walk(func(_ string, e *DirectoryEntry) error {
-		if e.FirstCluster >= 2 {
-			f.markChainReachable(reachable, e.FirstCluster)
-		}
-		return nil
-	})
-	return reachable, err
-}
-
-// markChainReachable adds every cluster of startCluster's chain to reachable.
-func (f *FAT) markChainReachable(reachable map[uint32]struct{}, startCluster uint32) {
-	if len(f.Tables) == 0 || startCluster < 2 {
-		return
-	}
-	t := f.Tables[0]
-	for c := startCluster; ; {
-		if _, ok := reachable[c]; ok {
-			return
-		}
-		reachable[c] = struct{}{}
-		if int(c) >= t.Len() || !t.Readable(c) {
-			return
-		}
-		e := t.Entries[c]
-		if e < 2 || e > 0x0FFFFFEF {
-			return
-		}
-		c = uint32(e)
-	}
-}
-
-// readChainData reads the listed clusters into one buffer.
-func (f *FAT) readChainData(clusters []uint32) ([]byte, error) {
-	if len(clusters) == 0 {
-		return nil, nil
-	}
-	// readDirectoryData and ReadClusterChain bound their chains already; this
-	// path has no other guard, and the buffer is one allocation of the whole
-	// chain, so it cannot be allowed to skip the same check.
-	if err := f.checkChainFits(clusters[0], len(clusters)); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, len(clusters)*f.ClusterSize)
-	for i, c := range clusters {
-		off, err := f.ClusterOffset(c)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := f.readAt(off, buf[i*f.ClusterSize:(i+1)*f.ClusterSize]); err != nil {
-			return nil, err
-		}
-	}
-	return buf, nil
-}
-
-// tryParseAsDirectory interprets raw bytes as a FAT directory, returning nil if
-// they do not look like one.
-func (f *FAT) tryParseAsDirectory(data []byte) []*DirectoryEntry {
-	if len(data) < DirEntrySize || data[0] == 0 {
-		return nil
-	}
-	nEntries := len(data) / DirEntrySize
-	rawDir := make([]RawDirectoryEntry, nEntries)
-	if err := binary.Read(bytes.NewReader(data), binary.LittleEndian, &rawDir); err != nil {
-		return nil
-	}
-	return f.processRawDirectory(rawDir, nil, true)
 }
 
 func readBootSector(r io.Reader) (*BootSector, [512]byte, error) {

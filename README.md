@@ -21,7 +21,8 @@ unknown rather than silently truncated.
 
 When the copies disagree, the tool reports the discrepancy — as data the caller
 renders, not as a log line — and falls back to whichever copy holds a
-structurally valid chain. A genuine disagreement — both
+structurally valid chain. An entry only one copy could supply is taken from that
+copy, so two copies that lost different sectors complete each other. A genuine disagreement — both
 copies valid but different — is an error by default; `fstool -fat-policy`
 overrides it with `copy0`, `copy1`, or `best-effort`, which takes the allocated
 side per cluster and prefers copy 0 for the rest.
@@ -364,7 +365,8 @@ fstool cat disk.img README.TXT             # one file to stdout
 fstool extract -o ./out disk.img           # the whole volume
 fstool extract -o ./out disk.img A.TXT     # named files only
 fstool verify disk.img                     # read every file through and report
-fstool orphans -v disk.img                 # FAT: chains no directory entry points to
+fstool orphans -v disk.img                 # FAT, ext2: data no directory entry points to
+fstool extract -orphans -o ./out disk.img  # and recover it
 fstool ls -partition 2 disk.img            # a partition rather than offset 0
 fstool ls -fs hfs -offset 5632 mac.img     # say what and where, when it cannot tell
 fstool ls -geometry 18:2:512 floppy.86f    # an 86F image with no detectable geometry
@@ -382,13 +384,17 @@ fstool <info|ls|cat|extract|verify|orphans> [flags] <image-file> [path-in-image 
   -o, -f, -format     extract: where the files go, and whether to overwrite
   -forks string       extract: what to do with a resource fork (HFS)
   -ext                extract: append an extension the Finder type code implies (HFS)
+  -orphans            extract: write what the orphans command lists instead (FAT, ext2)
   -v                  print each file as it is handled
 
  fat only:
   -fat-policy string  which copy to trust when they disagree: strict, copy0, copy1, best-effort
   -contiguous         extract: read a file with a broken chain as a straight run of clusters
   -deleted            ls: include deleted entries
+ ext only:
+  -unallocated        orphans, extract -orphans: include inodes marked free
  iso only:
+  -names string       names to use: joliet, rockridge or iso (8.3); default is the best the disc has
   -sector-size int    bytes per sector: 2048 (cooked) or 2352 (raw); 0 probes both
  hfs only:
   -tz string          the zone the disk's clock was set to, for its timestamps
@@ -415,16 +421,34 @@ operator looking for the wrong problem.
 
 A FAT volume carries two copies of the allocation table, and on a damaged one
 they rarely agree. `-fat-policy strict` cross-checks them and refuses a chain
-they genuinely disagree about; `copy0` and `copy1` always use the first or
+they genuinely disagree about past the point where they part; `copy0` and `copy1` always use the first or
 second copy, and `best-effort` merges them, taking the non-free side per
 cluster. Each copy is read sector by sector, so a bad sector costs the entries
 it holds rather than the copy, and a chain reaching one of those entries is reported unknown rather
 than silently ended: they decode as zero, which is indistinguishable from
 "free".
 
+A file whose chain breaks keeps the clusters before the break. `extract` writes
+it at its recorded length with the rest zeroed and a `<name>.map` beside it, and
+`cat` stops there. A directory whose chain breaks still lists the entries in the
+clusters that are known.
+
 `orphans` lists the chains allocated in the FAT that no directory entry points to,
-which is where a deleted or unlinked file's data still is; `-v` lists the
-contents of any orphan that parses as a directory.
+which is where an unlinked file's data still is; `-v` lists the contents of any
+orphan that begins as a directory does. A chain that loops or has no proper end
+is marked incomplete. `extract -orphans` writes them: an orphaned directory as
+`cluster-NNNNNNNN/` with its files under their own names, and any other chain as
+`cluster-NNNNNNNN.bin`, which is a whole number of clusters long since the FAT
+does not record where the file ended.
+
+`ls -deleted` adds deleted entries, and what a deleted directory held while its
+cluster is still free. Deleting a file overwrites the first character of its
+short name; it is restored when the file has a long name, whose checksum covers
+it, and shown as `?` otherwise. `extract` does not write deleted files, since
+their clusters may be another file's by now.
+
+Short names are decoded as code page 437, the character set of the original IBM
+PC.
 
 A FAT32 volume whose boot sector is lost opens from the backup in sector 6.
 FAT12 and FAT16 keep no backup.
@@ -433,8 +457,8 @@ FAT12 and FAT16 keep no backup.
 
 Optimized for recovery rather than for mounting: nothing is replayed from the
 journal, and every size and index taken off the disk is bounded before it is
-used. A superblock or group descriptor table that will not read falls back to
-the backup copies, which sit at the sparse-super groups — 1, 3, 5, 7, 9, 25, 27
+used. A superblock that will not read, and any group descriptor that will not
+read or names blocks outside its group, is taken from the backup copies, which sit at the sparse-super groups — 1, 3, 5, 7, 9, 25, 27
 and so on. A backup is accepted only when its own fields agree with the
 geometry and the group that located it and the root directory is where it says,
 so a copy left by an older filesystem is not mistaken for this one's; `info` says
@@ -447,10 +471,17 @@ but nothing says where. How many blocks that is, though, is exact rather than a
 guess, which is what makes the hole fillable: `extract` writes the file at its
 full length with that run zeroed and a `<name>.map` beside it.
 
-A directory whose data stops coming back still yields the entries that arrived.
-Entries never span a block in ext2, so the blocks that read give up whole
-records and only the damaged block's names are lost — one bad sector under
-`/usr` costs the names in that sector, not the subtree beneath it.
+A directory is read one block at a time. Entries never span a block in ext2, so
+the blocks that read give up whole records and only the damaged block's names are
+lost — one bad sector under `/usr` costs the names in that block, not the subtree
+beneath it or the names after it.
+
+The files whose names were lost are still in the inode table. `orphans` lists
+every inode in use that no directory names, and `extract -orphans` writes them as
+`inode-NNNNNNNN.bin`; an orphaned directory becomes `inode-NNNNNNNN/` with its
+files under their own names. `-unallocated` adds inodes marked free, which finds
+deleted files on ext2 when their blocks have not been reused. ext3 clears a
+deleted file's block addresses, so there it finds nothing.
 
 #### ISO 9660
 
@@ -458,7 +489,8 @@ Joliet and Rock Ridge names are applied where the disc carries them, falling
 back to 8.3 names where it does not. Rock Ridge names are preferred, but a disc
 whose Rock Ridge records carry attributes and no names (as `hdiutil makehybrid`
 writes) is listed with its Joliet names and the Rock Ridge permissions and
-dates; `info` says which names are in use. A plain name with no extension
+dates; `info` says which names are in use and `-names` picks others. A disc whose
+Joliet root directory will not read is listed from its primary tree. A plain name with no extension
 loses the separator the format stores with it, so `README.;1` is listed as
 `README`.
 Each entry's date is the Rock Ridge modification time where there is one and
@@ -472,7 +504,9 @@ reported as partial. A tree mkisofs relocated to stay within eight levels is
 shown where it belongs rather than under `rr_moved`. Associated files, which
 share a name with the file they belong to, are skipped and counted. A path named
 on the command line is found by reading only the directories along it, so one
-file can be recovered without walking the whole disc. `info` adds the publisher, data preparer and
+file can be recovered without walking the whole disc. When part of a directory
+will not read, the subdirectories missing from it are recovered from the disc's
+path tables, which record every directory a second time. `info` adds the publisher, data preparer and
 application identifiers and the volume's creation, modification, expiration
 and effective dates when the disc records them. An image ripped raw holds 2352-byte
 sectors — a sync pattern, an address and an ECC area wrapped around the 2048
@@ -480,8 +514,8 @@ bytes of file data — and one ripped cooked holds only the 2048. The probe read
 the volume descriptor at both sizes and takes whichever answers, so
 `-sector-size` is only for an image it cannot choose between. A raw image
 reports more damage than a cooked one of the same disc: a sector's identity
-cannot be checked when its header was never recovered, so a hole anywhere in
-the 2352 bytes fails the sector, not just one in the payload.
+cannot be checked when its header was never recovered, so a hole there fails the
+sector. One in the ECC area after the payload costs the file nothing.
 
 What `ls` reports as lost is counted in each file's own bytes rather than the
 image's, since a raw sector is 2352 bytes on the medium and only 2048 of the
@@ -497,6 +531,9 @@ partition map. An HFS wrapper around an HFS+ volume is refused with the offset
 and length of the volume inside it, rather than opened as the almost-empty
 volume it looks like from outside — "this disk is empty" is the worst wrong
 answer a recovery tool can give.
+
+A catalog or extents overflow file whose header or leaf chain is damaged is
+searched node by node, so a lost node costs its own records and none of the rest.
 
 A volume's length is the partition's and not the image's, which is what locates
 the spare copy of the master directory block: it sits two logical blocks from

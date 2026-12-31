@@ -28,8 +28,13 @@ func FuzzReader(f *testing.F) {
 	f.Add(flatten(buildRelocatedISO(f)))
 	multi, _ := multiExtentISO(f, flagMultiExtent, "OTHER.DAT;1")
 	f.Add(flatten(multi))
-	// A real hdiutil image: Rock Ridge in both trees, and no NM in either.
-	if gz, err := os.Open("testdata/hdiutil-hybrid.iso.gz"); err == nil {
+	// Real images: one with Rock Ridge in both trees and no NM in either, and one
+	// whose names and symlinks continue in other sectors.
+	for _, path := range []string{"testdata/hdiutil-hybrid.iso.gz", rockRidgeFixture} {
+		gz, err := os.Open(path)
+		if err != nil {
+			continue
+		}
 		if zr, err := gzip.NewReader(gz); err == nil {
 			if img, err := io.ReadAll(zr); err == nil {
 				f.Add(img)

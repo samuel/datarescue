@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 )
@@ -223,10 +224,10 @@ func (v *Volume) boundAllocationArea() error {
 	return nil
 }
 
-// maxAllocationBlockSize is the largest allocation block HFS can address: the
-// block count is a uint16 and the format caps a volume at 2 GiB, which puts the
-// block size at 32 KiB even on the largest one.
-const maxAllocationBlockSize = 64 << 10
+// maxAllocationBlockSize is the largest allocation block an HFS volume needs.
+// The block count is a uint16, so the block size grows with the volume: 66,048
+// bytes at 4 GiB and this at 2 TiB, the largest volume Mac OS allows.
+const maxAllocationBlockSize = (2<<40/0xFFFF/logicalBlockSize + 1) * logicalBlockSize
 
 // validateMDB checks the fields the volume's own arithmetic rests on.
 func validateMDB(m *MDB) error {
@@ -276,7 +277,7 @@ func (v *Volume) readAtN(off int64, buf []byte) (int, error) {
 // the volume was opened over — the volume's own base is already in it, so the
 // result can be handed straight to a rescue map.
 //
-// The block number is a uint16 and the block size is capped at 64 KiB, so the
+// The block number is a uint16 and the block size is capped at 32 MiB, so the
 // product cannot come near overflowing int64 and needs no guard.
 func (v *Volume) AllocBlockOffset(n uint16) int64 {
 	return v.base + v.allocBlockByteOffset(uint32(n))
@@ -434,40 +435,20 @@ func (c CatalogIssue) String() string {
 // node, and if anything went wrong the remaining nodes up to TotalNodeCount are
 // scanned directly for leaves.
 func (v *Volume) WalkCatalog(fn func(CatalogRecords) error) ([]CatalogIssue, error) {
-	// Read node 0 at the minimum node size to learn the real one.
-	nodeSize := uint16(512)
-	node0, err := v.readCatalogNode(0, nodeSize)
-	if err != nil {
-		return nil, err
+	var issues []CatalogIssue
+	btHead, nodeSize, headErr := readBTreeHeader(v.catalogFork())
+	if headErr != nil {
+		// Only the header says where the leaves begin, so every node is looked
+		// at instead. A catalog's nodes are always 512 bytes.
+		issues = append(issues, CatalogIssue{Err: fmt.Errorf("hfs: the catalog's header is lost, so all of it was searched: %w", headErr)})
+		btHead = BTreeHeader{TotalNodeCount: math.MaxUint32}
+		nodeSize = logicalBlockSize
 	}
 
-	var btHead BTreeHeader
-	// The header record follows the 12-byte descriptor and 2 reserved bytes.
-	if err := binary.Read(bytes.NewReader(node0[14:]), binary.BigEndian, &btHead); err != nil {
-		return nil, fmt.Errorf("hfs: read catalog header: %w", err)
-	}
-
-	// NodeSize is a disk field. Zero makes readCatalogNode return an empty
-	// buffer and node0[14:] panic; a non-power-of-two or oversized value would
-	// misplace every record offset in the tree.
-	if !validNodeSize(btHead.NodeSize) {
-		return nil, fmt.Errorf("hfs: catalog header declares invalid node size %d", btHead.NodeSize)
-	}
-	if btHead.NodeSize != nodeSize {
-		nodeSize = btHead.NodeSize
-		node0, err = v.readCatalogNode(0, nodeSize)
-		if err != nil {
-			return nil, err
-		}
-		if err := binary.Read(bytes.NewReader(node0[14:]), binary.BigEndian, &btHead); err != nil {
-			return nil, fmt.Errorf("hfs: read catalog header: %w", err)
-		}
-	}
-
-	w := &catalogWalker{v: v, fn: fn, nodeSize: nodeSize, visited: make(map[uint32]struct{})}
+	w := &catalogWalker{v: v, fn: fn, nodeSize: nodeSize, issues: issues, visited: make(map[uint32]struct{})}
 
 	// Follow the leaf chain.
-	chainOK := true
+	chainOK := headErr == nil
 	var last uint32
 	for currentNode := btHead.FirstLeafNode; currentNode != 0; {
 		if _, seen := w.visited[currentNode]; seen {

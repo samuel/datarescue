@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 )
 
@@ -38,6 +37,10 @@ const dirEntryHeaderSize = 8
 
 // ReadDir returns the entries of directory dirIno, including those with a zero
 // inode number when includeDeleted is set.
+//
+// The directory is read one block at a time. Entries never span a block, so one
+// that will not read costs its own entries and none of those after it. What was
+// recovered is returned with a *DirReadError, a *DirParseError or both.
 func (fs *FS) ReadDir(dirIno *Inode, includeDeleted bool) ([]*DirEntry, error) {
 	if !dirIno.IsDir() {
 		return nil, fmt.Errorf("extfs: inode is not a directory (mode 0x%04X)", dirIno.Mode)
@@ -46,31 +49,90 @@ func (fs *FS) ReadDir(dirIno *Inode, includeDeleted bool) ([]*DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Keep what came back. Entries never span a block, so the blocks that did
-	// read are whole directory blocks and their entries are real. Discarding
-	// them would lose every file under the directory for one bad sector;
-	// keeping them loses only the entries in that sector.
-	data, readErr := io.ReadAll(rd)
 	hasFiletype := fs.sb.FeatureIncompat&FeatureIncompatFiletype != 0
-	entries, parseErr := parseDirData(data, fs.blkSize, hasFiletype, includeDeleted)
-	if readErr != nil {
-		readErr = &DirReadError{Recovered: int64(len(data)), Err: readErr}
+	bs := int64(fs.blkSize)
+	size := dirIno.Size
+	var lost DirReadError
+	if most := int64(fs.sb.BlocksCount) * bs; size > most {
+		lost.add(size-most, fmt.Errorf("the directory's size of %d bytes is more than the volume holds", size))
+		size = most
 	}
-	return entries, errors.Join(readErr, parseErr)
+
+	var entries []*DirEntry
+	var badBlocks []int64
+	buf := make([]byte, fs.blkSize)
+	for blk := int64(0); blk*bs < size; {
+		sp := rd.resolveBlock(blk)
+		next := blk + 1
+		if sp.err != nil {
+			next = max(sp.first+sp.count, next)
+			if sp.count == 0 {
+				next = (size + bs - 1) / bs // nothing after an impossible block number is addressable
+			}
+		}
+		want := min(next*bs, size) - blk*bs
+		off := blk * bs
+		blk = next
+		switch {
+		case sp.err != nil:
+			lost.add(want, sp.err)
+			continue
+		case sp.phys == 0:
+			lost.add(want, errDirHole)
+			continue
+		}
+		if err := fs.checkBlock(int64(sp.phys)); err != nil {
+			lost.add(want, &BlockReadError{BlockNum: sp.phys, Lost: 1, Err: err})
+			continue
+		}
+		n, err := fs.readAtN(fs.blockOffset(sp.phys), buf[:want])
+		got, sound := parseDirBlock(buf[:n], hasFiletype, includeDeleted)
+		entries = append(entries, got...)
+		lost.Recovered += int64(n)
+		if err != nil {
+			// The chain of the part that read runs into the part that did not.
+			lost.add(want-int64(n), &BlockReadError{BlockNum: sp.phys, Lost: 1, Err: err})
+			continue
+		}
+		if !sound {
+			badBlocks = append(badBlocks, off)
+		}
+	}
+	var errs []error
+	if lost.Err != nil {
+		errs = append(errs, &lost)
+	}
+	if len(badBlocks) > 0 {
+		errs = append(errs, &DirParseError{BadBlocks: badBlocks})
+	}
+	return entries, errors.Join(errs...)
 }
 
-// DirReadError reports that a directory's data stopped coming back. The entries
-// parsed out of what did arrive are returned alongside it, so a caller can tell
+// errDirHole reports a directory block with no address. Unlike a file, a
+// directory has no holes.
+var errDirHole = errors.New("a block of the directory has no address")
+
+// DirReadError reports that parts of a directory's data did not come back. The
+// entries parsed out of the rest are returned alongside it, so a caller can tell
 // a complete directory from a partially recovered one.
 type DirReadError struct {
-	// Recovered is how many bytes of the directory's data came back before the
-	// read failed.
+	// Recovered is how many bytes of the directory's data came back.
 	Recovered int64
-	Err       error
+	// Lost is how many did not.
+	Lost int64
+	// Err is the first failure.
+	Err error
+}
+
+func (e *DirReadError) add(lost int64, err error) {
+	e.Lost += lost
+	if e.Err == nil {
+		e.Err = err
+	}
 }
 
 func (e *DirReadError) Error() string {
-	return fmt.Sprintf("extfs: read directory data: %s (%d bytes recovered)", e.Err, e.Recovered)
+	return fmt.Sprintf("extfs: read directory data: %s (%d bytes recovered, %d lost)", e.Err, e.Recovered, e.Lost)
 }
 
 func (e *DirReadError) Unwrap() error { return e.Err }
@@ -81,36 +143,12 @@ func (e *DirReadError) Unwrap() error { return e.Err }
 type DirParseError struct {
 	// BadBlocks holds the byte offset within the directory data of each block
 	// whose entry chain did not parse.
-	BadBlocks []int
+	BadBlocks []int64
 }
 
 func (e *DirParseError) Error() string {
-	return fmt.Sprintf("extfs: %d directory block(s) with a malformed entry chain at offsets %v",
-		len(e.BadBlocks), e.BadBlocks)
-}
-
-// parseDirData parses directory entries one block at a time. Entries never span
-// a block in ext2, so a corrupt rec_len damages only its own block: parsing
-// resynchronizes at the next block boundary instead of desynchronizing the rest
-// of the directory.
-func parseDirData(data []byte, blkSize int, hasFiletype, includeDeleted bool) ([]*DirEntry, error) {
-	if blkSize <= 0 {
-		blkSize = len(data)
-	}
-	var entries []*DirEntry
-	var badBlocks []int
-	for base := 0; base < len(data); base += blkSize {
-		end := min(base+blkSize, len(data))
-		got, ok := parseDirBlock(data[base:end], hasFiletype, includeDeleted)
-		entries = append(entries, got...)
-		if !ok {
-			badBlocks = append(badBlocks, base)
-		}
-	}
-	if len(badBlocks) > 0 {
-		return entries, &DirParseError{BadBlocks: badBlocks}
-	}
-	return entries, nil
+	return fmt.Sprintf("extfs: %d directory block(s) with a malformed entry chain, the first at offset %d",
+		len(e.BadBlocks), e.BadBlocks[0])
 }
 
 // parseDirBlock parses one directory block, returning its entries and whether

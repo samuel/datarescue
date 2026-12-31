@@ -17,10 +17,16 @@ type Extent struct {
 // are coalesced.
 func (f *FAT) ChainExtents(cluster uint32, size int64) ([]Extent, error) {
 	clusters, err := f.resolveClusterChain(cluster)
+	extents, eerr := f.clusterExtents(clusters, size)
 	if err != nil {
-		return nil, err
+		return extents, err
 	}
-	return f.clusterExtents(clusters, size)
+	return extents, eerr
+}
+
+// OrphanExtents maps an orphaned chain to the image ranges holding it.
+func (f *FAT) OrphanExtents(o *OrphanChain) ([]Extent, error) {
+	return f.clusterExtents(o.Clusters, o.Size)
 }
 
 // clusterExtents maps a cluster list to image ranges.

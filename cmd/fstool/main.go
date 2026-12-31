@@ -82,7 +82,7 @@ func commands() []subcmd.Command {
 		},
 		{
 			Name: "orphans", Usage: "<image-file>",
-			Summary: "list data allocated but named by no directory entry",
+			Summary: "list data allocated but named by no directory entry (FAT, ext2)",
 			MinArgs: 1, MaxArgs: 1,
 			Setup: func(fs *fstool.FlagSet) {
 				fs.BoolVar(&orphansVerbose, "v", false, "list the contents of an orphaned directory")

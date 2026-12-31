@@ -16,7 +16,9 @@ import (
 )
 
 // Driver reads ext2/ext3.
-type Driver struct{}
+type Driver struct {
+	unallocated bool
+}
 
 // New returns the ext driver.
 func New() *Driver { return &Driver{} }
@@ -24,9 +26,11 @@ func New() *Driver { return &Driver{} }
 func (*Driver) Name() string    { return "ext" }
 func (*Driver) Summary() string { return "ext2/ext3" }
 
-// Flags registers nothing: everything ext2 recovery needs is already a shared
-// flag. The method exists because the Driver interface requires it.
-func (*Driver) Flags(*fstool.FlagSet) {}
+// Flags registers the one ext-specific flag.
+func (d *Driver) Flags(fs *fstool.FlagSet) {
+	fs.BoolVar(&d.unallocated, "unallocated", false,
+		"orphans, extract -orphans: include inodes marked free, whose blocks may have been reused")
+}
 
 // Probe reports whether an ext2 superblock sits at off.
 //
@@ -55,18 +59,19 @@ func (*Driver) PartitionMatches(t byte) bool {
 
 // Open opens the volume. hint is the *extfs.FS the probe already built, so the
 // superblock and descriptor table are not read a second time.
-func (*Driver) Open(im *diskimage.Image, hint any) (fstool.Volume, error) {
+func (d *Driver) Open(im *diskimage.Image, hint any) (fstool.Volume, error) {
 	if fs, ok := hint.(*extfs.FS); ok && fs != nil {
-		return &volume{fs: fs, im: im}, nil
+		return &volume{d: d, fs: fs, im: im}, nil
 	}
 	fs, err := extfs.Open(im.Reader, im.Offset)
 	if err != nil {
 		return nil, err
 	}
-	return &volume{fs: fs, im: im}, nil
+	return &volume{d: d, fs: fs, im: im}, nil
 }
 
 type volume struct {
+	d  *Driver
 	fs *extfs.FS
 	im *diskimage.Image
 	// drained is how many of the filesystem's diagnostics have been reported.
@@ -92,13 +97,50 @@ func (v *volume) Walk(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error) 
 	issues, err := v.fs.Walk(func(path string, _ *extfs.DirEntry, ino *extfs.Inode) error {
 		return fn(entryFor(path, ino))
 	})
+	return walkDiagnostics(issues), err
+}
+
+func walkDiagnostics(issues []extfs.WalkIssue) []fstool.Diagnostic {
 	diags := make([]fstool.Diagnostic, 0, len(issues))
 	for _, wi := range issues {
 		diags = append(diags, fstool.Diagnostic{
 			Path: wi.Path, Kind: "walk", Damage: true, Text: wi.Err.Error(),
 		})
 	}
-	return diags, err
+	return diags
+}
+
+// WalkOrphans yields the inodes no directory names.
+func (v *volume) WalkOrphans(fn func(fstool.Entry) error) ([]fstool.Diagnostic, error) {
+	issues, err := v.fs.WalkOrphans(v.d.unallocated, func(path string, _ *extfs.DirEntry, ino *extfs.Inode) error {
+		return fn(entryFor(path, ino))
+	})
+	return walkDiagnostics(issues), err
+}
+
+// Orphans lists them.
+func (v *volume) Orphans(w io.Writer, _ bool) (int, error) {
+	var found int
+	diags, err := v.WalkOrphans(func(e fstool.Entry) error {
+		found++
+		var note string
+		if e.Key.(key).ino.Deleted() { //nolint:forcetypeassert // entryFor sets it
+			note = "  (deleted)"
+		}
+		_, err := fmt.Fprintf(w, "%s %12d  %s  %s%s\n",
+			e.Mode, e.Size, e.ModTime.Format(time.DateTime), e.Path, note)
+		return err
+	})
+	if err != nil {
+		return found, err
+	}
+	for _, d := range diags {
+		fmt.Fprintln(w, d) //nolint:errcheck // report output
+	}
+	if found == 0 {
+		fmt.Fprintln(w, "No orphaned inodes found.") //nolint:errcheck // report output
+	}
+	return found + len(diags), nil
 }
 
 func entryFor(path string, ino *extfs.Inode) fstool.Entry {

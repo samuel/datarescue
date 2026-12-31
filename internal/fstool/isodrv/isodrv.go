@@ -13,12 +13,14 @@ import (
 
 	"samuelks.com/datarescue/diskimage"
 	"samuelks.com/datarescue/internal/fstool"
+	"samuelks.com/datarescue/internal/subcmd"
 	"samuelks.com/datarescue/iso"
 )
 
 // Driver reads ISO 9660.
 type Driver struct {
 	sectorSize int
+	names      string
 }
 
 // New returns the ISO driver.
@@ -32,12 +34,17 @@ func (*Driver) Summary() string { return "ISO 9660" }
 func (d *Driver) Flags(fs *fstool.FlagSet) {
 	fs.IntVar(&d.sectorSize, "sector-size", 0,
 		"bytes per sector: 2048 (cooked) or 2352 (raw); 0 probes both")
+	fs.StringVar(&d.names, "names", "",
+		"names to use: joliet, rockridge or iso (8.3); empty picks the best the disc has")
 }
 
-// ValidateFlags checks the sector size.
+// ValidateFlags checks the sector size and the names.
 func (d *Driver) ValidateFlags() error {
 	if d.sectorSize != 0 && !slices.Contains(iso.SectorSizes, d.sectorSize) {
 		return fmt.Errorf("-sector-size %d: must be 2048 or 2352", d.sectorSize)
+	}
+	if d.names != "" && !slices.Contains([]string{"joliet", "rockridge", "iso"}, d.names) {
+		return fmt.Errorf("-names %q: must be joliet, rockridge or iso", d.names)
 	}
 	return nil
 }
@@ -83,16 +90,18 @@ func (*Driver) PartitionMatches(byte) bool { return true }
 // the sector-size probe does not run a second time. That probe reads the
 // volume descriptor at each candidate size, so it is not free.
 func (d *Driver) Open(im *diskimage.Image, hint any) (fstool.Volume, error) {
-	if rd, ok := hint.(*iso.Reader); ok && rd != nil {
-		return &volume{r: rd, im: im}, nil
+	rd, ok := hint.(*iso.Reader)
+	if !ok || rd == nil {
+		ra, err := im.ReaderAt()
+		if err != nil {
+			return nil, err
+		}
+		if rd, err = d.open(ra); err != nil {
+			return nil, err
+		}
 	}
-	ra, err := im.ReaderAt()
-	if err != nil {
-		return nil, err
-	}
-	rd, err := d.open(ra)
-	if err != nil {
-		return nil, err
+	if err := rd.UseNames(iso.NameSource(d.names)); err != nil {
+		return nil, subcmd.Usage(fmt.Errorf("-names %s: %w", d.names, err))
 	}
 	return &volume{r: rd, im: im}, nil
 }
@@ -226,6 +235,11 @@ func (v *volume) Damage(e fstool.Entry) (int64, int) {
 		return 0, 0
 	}
 	ss := int64(v.r.SectorSize())
+	dataOffset, err := iso.DataOffset(v.r.SectorSize())
+	if err != nil {
+		return 0, 0
+	}
+	dataOff := int64(dataOffset)
 	var lost int64
 	var ranges int
 	for _, x := range k.e.Extents {
@@ -235,16 +249,21 @@ func (v *volume) Damage(e fstool.Entry) (int64, int) {
 		off, length := v.r.ExtentBytes(x)
 		// The extent is relative to the volume, and the map describes the image.
 		off += v.im.Offset
+		// A sector gives up its payload to the first byte that will not read.
+		// On a raw image the EDC/ECC after the payload is not the file's.
 		counted := int64(-1) // the last sector already counted; ranges can share one
 		for _, b := range v.im.Unrecovered(off, length) {
-			ranges++
-			first := max((b.Offset-off)/ss, counted+1)
-			last := (b.Offset + b.Size - 1 - off) / ss
-			for sec := first; sec <= last; sec++ {
-				lost += min(iso.UserDataSize, x.Size-sec*iso.UserDataSize)
+			before := lost
+			start := b.Offset - off
+			for sec := max(start/ss, counted+1); sec <= (start+b.Size-1)/ss; sec++ {
+				read := min(max(start-sec*ss-dataOff, 0), iso.UserDataSize)
+				lost += max(min(iso.UserDataSize, x.Size-sec*iso.UserDataSize)-read, 0)
+				if read < iso.UserDataSize {
+					counted = sec
+				}
 			}
-			if last > counted {
-				counted = last
+			if lost > before {
+				ranges++
 			}
 		}
 	}

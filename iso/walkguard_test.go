@@ -9,14 +9,15 @@ import (
 	"testing"
 )
 
+const ceSize = 28
+
 // ceEntry is a Rock Ridge CE (continuation area) System Use entry pointing at
 // the given LBA, offset and length.
 func ceEntry(lba, off, length uint32) []byte {
-	e := make([]byte, 16)
-	e[0], e[1], e[2], e[3] = 'C', 'E', 16, 1
-	binary.LittleEndian.PutUint32(e[4:], lba)
-	binary.LittleEndian.PutUint32(e[8:], off)
-	binary.LittleEndian.PutUint32(e[12:], length)
+	e := []byte{'C', 'E', ceSize, 1}
+	for _, v := range []uint32{lba, off, length} {
+		e = append(e, both32(v)...)
+	}
 	return e
 }
 
@@ -63,10 +64,10 @@ func TestRockRidgeSelfReferentialContinuation(t *testing.T) {
 
 	// A continuation area holding nothing but a CE pointing back at itself.
 	ceLBA := b.alloc() // 19
-	copy(b.sector(ceLBA), ceEntry(uint32(ceLBA), 0, 16))
+	copy(b.sector(ceLBA), ceEntry(uint32(ceLBA), 0, ceSize))
 
 	fileLBA := b.alloc() // 20
-	appendSUARecord(root, off, []byte("LOOP.TXT;1"), ceEntry(uint32(ceLBA), 0, 16))
+	appendSUARecord(root, off, []byte("LOOP.TXT;1"), ceEntry(uint32(ceLBA), 0, ceSize))
 	copy(b.sector(fileLBA), []byte("x"))
 
 	b.buildPVD(uint32(rootLBA), 2048, "CELOOP")
@@ -123,10 +124,10 @@ func TestRockRidgeContinuationChainDepth(t *testing.T) {
 	// no (lba, offset) pair is ever seen twice.
 	a, c := b.alloc(), b.alloc() // 19, 20
 	for i := range maxCEDepth + 4 {
-		copy(b.sector(a)[i*16:], ceEntry(uint32(c), uint32(i*16), 16))
-		copy(b.sector(c)[i*16:], ceEntry(uint32(a), uint32((i+1)*16), 16))
+		copy(b.sector(a)[i*ceSize:], ceEntry(uint32(c), uint32(i*ceSize), ceSize))
+		copy(b.sector(c)[i*ceSize:], ceEntry(uint32(a), uint32((i+1)*ceSize), ceSize))
 	}
-	appendSUARecord(root, off, []byte("DEEP.TXT;1"), ceEntry(uint32(a), 0, 16))
+	appendSUARecord(root, off, []byte("DEEP.TXT;1"), ceEntry(uint32(a), 0, ceSize))
 
 	b.buildPVD(uint32(rootLBA), 2048, "CEDEEP")
 	path := b.write(t.Name())
