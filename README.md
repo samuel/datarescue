@@ -546,7 +546,8 @@ application identifiers and the volume's creation, modification, expiration
 and effective dates when the disc records them. An image ripped raw holds 2352-byte
 sectors — a sync pattern, an address and an ECC area wrapped around the 2048
 bytes of file data — and one ripped cooked holds only the 2048. The probe reads
-the volume descriptor at both sizes and takes whichever answers, so
+the volume descriptor at both sizes and takes whichever answers.
+
 On a CD-ROM XA disc a file recorded in Form 2 sectors, such as a Video CD's
 `.DAT`, comes out at its full 2324 bytes a sector. A cooked image holds only 2048
 of them, which is reported. A file that mixes the two forms cannot be laid out
@@ -568,7 +569,10 @@ choose.
 
 Reads HFS ("Mac OS Standard"), HFS+ ("Mac OS Extended") and HFSX volumes, in a
 raw image or in an MBR or Apple partition map. An HFS volume that only wraps an
-HFS+ one is opened as the volume inside it.
+HFS+ one is opened as the volume inside it. In an image of whole CD sectors, such
+as a data track `cuetool export` wrote from a Mode 2 disc, the partition map and
+the volume are looked for in the sectors' user data. `-offset` still counts the
+image's own bytes.
 
 On HFS+:
 

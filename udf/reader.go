@@ -161,7 +161,7 @@ func (v *Volume) Ranges(e Entry, fn func(ImageRange)) {
 		return
 	}
 	e.fe.resolve(v)
-	raw, isRaw := v.ra.(cooked)
+	raw, isRaw := v.ra.(iso.UserData)
 	var at int64
 	for _, r := range e.fe.runs {
 		switch {
@@ -171,7 +171,7 @@ func (v *Volume) Ranges(e Entry, fn func(ImageRange)) {
 		default:
 			for off := int64(0); off < r.length; {
 				n := min(iso.UserDataSize-(r.off+off)%iso.UserDataSize, r.length-off)
-				fn(ImageRange{at + off, raw.offset(r.off + off), n})
+				fn(ImageRange{at + off, raw.Offset(r.off + off), n})
 				off += n
 			}
 		}

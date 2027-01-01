@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fstool info` names every filesystem in an image that has more than one, with
   the flags that open each. `cuetool verify` checks all of them, UDF included; its
   JSON report has a `filesystems` list in place of `filesystem`.
+- `fstool` finds HFS volumes and partition tables in an image of 2352- or 2336-byte
+  CD sectors, so the Mac side of a hybrid disc can be read from a raw rip.
 - An MBR beside an Apple partition map is read when the map leads to nothing.
 - `fstool` reads ext4 volumes: extent trees, 64-bit block numbers, files stored in
   their inode and all layouts of the group metadata. Metadata checksums are used

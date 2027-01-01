@@ -239,19 +239,21 @@ func appleVolumes(ra io.ReaderAt, size int64, sectorSize int, start int64, vr *V
 	geoms, _ := iso.Geometries(sectorSize)
 	var sec0Err error
 	for _, g := range geoms {
-		sr := &sectorReader{ra: ra, geom: g, start: start}
+		// A partition can begin part way into a sector, so its offset is left to
+		// apm.ReadMap and hfs.Open.
+		trackOff := start * int64(sectorSize)
+		sr := iso.UserData{Image: io.NewSectionReader(ra, trackOff, size-trackOff), Geometry: g}
 		var sig [2]byte
 		_, err := sr.ReadAt(sig[:], 0)
 		if err != nil || sig == apm.DriverSignature {
-			out := parseAPM(sr, vr)
+			out := parseAPM(sr, start, vr)
 			// The map does not need sector 0, so it was looked for anyway.
 			if err == nil || out[0].Type != FSApplePartitionMap {
 				return out, nil
 			}
 			sec0Err = err
 		}
-		cooked := (size/int64(sectorSize) - start) * iso.UserDataSize
-		if vol, err := hfs.Open(sr, 0, cooked); err == nil {
+		if vol, err := hfs.Open(sr, 0, sr.Size(size-trackOff)); err == nil {
 			res := &FSResult{}
 			fillHFS(res, vol, start, vr)
 			return []*FSResult{res}, nil
@@ -335,43 +337,12 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 	return res
 }
 
-// sectorReader presents the user data of raw or cooked CD sectors as a flat
-// byte stream, so a parser that reads by byte offset can read a filesystem
-// inside a BIN.
-//
-// It begins at a track, and a partition's offset within that is left to
-// apm.ReadMap and hfs.Open, since it can be part way into a 2048-byte sector.
-type sectorReader struct {
-	ra    io.ReaderAt
-	geom  iso.Geometry
-	start int64 // the sector the stream begins at
-}
-
-func (sr *sectorReader) ReadAt(p []byte, off int64) (int, error) {
-	var totalRead int
-	for totalRead < len(p) {
-		currentOff := off + int64(totalRead)
-		sector := sr.start + currentOff/iso.UserDataSize
-		inSector := currentOff % iso.UserDataSize
-		binOffset := sector*int64(sr.geom.SectorSize) + int64(sr.geom.DataOffset) + inSector
-
-		toRead := min(int64(len(p)-totalRead), iso.UserDataSize-inSector)
-
-		n, err := sr.ra.ReadAt(p[totalRead:totalRead+int(toRead)], binOffset)
-		totalRead += n
-		if err != nil {
-			return totalRead, err
-		}
-	}
-	return totalRead, nil
-}
-
 // parseAPM walks an Apple partition map and looks inside the HFS volumes it
-// lists.
+// lists. sr begins at sector start.
 //
 // The first result carries what the map itself has to say. It is of type
 // FSApplePartitionMap when no volume opened.
-func parseAPM(sr *sectorReader, vr *VerifyResult) []*FSResult {
+func parseAPM(sr io.ReaderAt, start int64, vr *VerifyResult) []*FSResult {
 	res := &FSResult{Type: FSApplePartitionMap}
 
 	m, err := apm.ReadMap(sr, 0)
@@ -414,7 +385,7 @@ func parseAPM(sr *sectorReader, vr *VerifyResult) []*FSResult {
 			volume = &FSResult{}
 			out = append(out, volume)
 		}
-		fillHFS(volume, vol, sr.start, vr)
+		fillHFS(volume, vol, start, vr)
 	}
 	return out
 }

@@ -63,30 +63,6 @@ func (v *Volume) Issues() []Issue {
 	return out
 }
 
-// cooked is the user data of an image with raw sectors, end to end.
-type cooked struct {
-	ra io.ReaderAt
-	g  iso.Geometry
-}
-
-func (c cooked) offset(off int64) int64 {
-	return off/iso.UserDataSize*int64(c.g.SectorSize) + int64(c.g.DataOffset) + off%iso.UserDataSize
-}
-
-func (c cooked) ReadAt(p []byte, off int64) (int, error) {
-	var total int
-	for total < len(p) {
-		n := min(len(p)-total, iso.UserDataSize-int(off%iso.UserDataSize))
-		got, err := c.ra.ReadAt(p[total:total+n], c.offset(off))
-		total += got
-		if got < n {
-			return total, err
-		}
-		off += int64(n)
-	}
-	return total, nil
-}
-
 // blockSizes are the sector sizes of the media UDF is written to, the usual one
 // first.
 var blockSizes = []int{2048, 512, 4096, 1024}
@@ -103,7 +79,8 @@ func Open(ra io.ReaderAt, size int64) (*Volume, error) {
 		for _, g := range geoms {
 			data, length, sizes := ra, size, blockSizes
 			if g.SectorSize != iso.UserDataSize {
-				data, length, sizes = cooked{ra, g}, size/int64(g.SectorSize)*iso.UserDataSize, blockSizes[:1]
+				u := iso.UserData{Image: ra, Geometry: g}
+				data, length, sizes = u, u.Size(size), blockSizes[:1]
 			}
 			recognized = recognized || hasRecognition(data)
 			for _, bs := range sizes {

@@ -91,6 +91,10 @@ func Survey(path string, opts Options, fn func(*Image)) error {
 
 // Image is a located filesystem: a reader positioned over the whole image and
 // the byte offset at which the filesystem starts.
+//
+// In an image of whole CD sectors, a volume that had to be looked for in their
+// user data is described in terms of it: Reader holds nothing else, and Offset,
+// Size and Blocks count its bytes and not the image's.
 type Image struct {
 	Reader io.ReadSeeker
 	Offset int64
@@ -215,6 +219,9 @@ func Open(path string, opts Options) (*Image, error) {
 		return nil, err
 	}
 	im.MapPath, im.Blocks = src.MapPath, src.Blocks
+	if u, ok := im.Reader.(*userReader); ok {
+		im.Blocks = u.blocks(src.Blocks)
+	}
 	return im, nil
 }
 
@@ -306,6 +313,17 @@ func locate(r io.ReadSeeker, closer io.Closer, size int64, opts Options) (*Image
 	im, err := c.locate(size, opts)
 	if im != nil {
 		return im, nil
+	}
+	// Only a parser that knows CD sectors can find anything in an image of whole
+	// ones, so the others, and the partition tables, are given the user data.
+	if ra, ok := r.(io.ReaderAt); ok {
+		if u := newUserReader(ra, size); u != nil {
+			c.r = u
+			if im, err = c.locate(u.Size(), opts); im != nil {
+				im.Source += fmt.Sprintf(", in %d-byte sectors", u.geom.SectorSize)
+				return im, nil
+			}
+		}
 	}
 	if c.spare != nil {
 		return c.spare, nil
