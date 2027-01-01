@@ -117,7 +117,7 @@ type volume struct {
 // Bytes is the volume's own length, in the medium's sectors rather than the
 // file's, since that is the range the rescue map describes.
 func (v *volume) Bytes() int64 {
-	return v.r.TotalSectors() * int64(v.r.SectorSize())
+	return v.r.End() * int64(v.r.SectorSize())
 }
 
 func (v *volume) Close() error { return nil }
@@ -214,6 +214,11 @@ func (v *volume) Damage(e fstool.Entry) (int64, int) {
 		}
 		payload := x.SectorData()
 		off, length := v.r.ExtentBytes(x)
+		if off < 0 {
+			lost += x.Size // in an earlier session, which the image does not hold
+			ranges++
+			continue
+		}
 		// The extent is relative to the volume, and the map describes the image.
 		off += v.im.Offset
 		// A sector gives up its payload to the first byte that will not read.
@@ -278,6 +283,9 @@ func (v *volume) Info(w io.Writer) error {
 	}
 	p("Sector size:   %d bytes (%s)", v.r.SectorSize(), sectorKind(v.r.Geometry()))
 	p("Sectors:       %d", v.r.TotalSectors())
+	if first := v.r.FirstSector(); first != 0 {
+		p("First sector:  %d on the disc; the image holds a later session", first)
+	}
 	p("Joliet:        %s", yesNo(v.r.HasJoliet()))
 	p("Enhanced:      %s", yesNo(v.r.HasEnhanced()))
 	p("Rock Ridge:    %s", yesNo(v.r.HasRockRidge()))

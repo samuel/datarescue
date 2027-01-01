@@ -85,10 +85,10 @@ What is not supported:
   first; the tools recognize one and say so.
 - Reading a drive on Windows. `disctool` works on Linux and macOS only; the
   other tools run anywhere Go does.
-- An ISO exported by `cuetool export` from a data track that does not start at
-  disc LBA 0, or ripped by `disctool rip -format iso` from a session that does
-  not, keeps the disc's absolute LBAs in its directory records while the file's
-  own offsets start at 0, so those records point at the wrong place in it.
+- Files in an earlier session of a disc, from an ISO made of a later one. `fstool`
+  works out where such an ISO was on the disc and reads what it holds; other
+  software may not, since its addresses count from the start of the disc. Rip a
+  disc written over several sessions as BIN/CUE to keep all of it.
 
 ## Packages
 
@@ -802,9 +802,10 @@ dropped; `fstool` opens that too.
 
 Each track is written with a `.map` of its own where the source had one, so an
 exported ISO or WAV stays interpretable: see "Carrying the damage forward"
-above. Note that for a data track not starting at disc LBA 0, the exported ISO's
-internal directory LBAs are the disc's absolute ones while the file's own
-offsets are track-relative.
+above. An ISO from a data track that does not start the disc keeps addresses that
+count from the start of the disc. `fstool` allows for that; other software may
+not.
+
 ### 1steptool
 
 Restores files from Iomega 1-Step Backup archives, the `*.1-Step` files the

@@ -97,6 +97,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cuetool verify` did not look for a filesystem in a later session, so an enhanced
+  music CD was reported as having none. `fstool` could not list the ISO 9660 files
+  of an ISO made from such a session.
 - `disctool rip -cooked-fallback` on macOS failed for every sector of a CD with an
   audio track, or could read from the wrong place on the disc.
 - 86F: a sector with a CRC error could be returned as good data.

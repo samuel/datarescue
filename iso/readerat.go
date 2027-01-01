@@ -63,8 +63,7 @@ func (f *FileReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, f.err
 	}
 	g := f.r.geom
-	ss := int64(g.SectorSize)
-	cooked := ss == UserDataSize
+	cooked := g.SectorSize == UserDataSize
 	var n int
 	for n < len(p) {
 		pos := off + int64(n)
@@ -83,7 +82,11 @@ func (f *FileReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		if !cooked {
 			chunk = min(chunk, payload-inner)
 		}
-		start := (x.LBA+within/payload)*ss + int64(g.DataOffset)
+		start, err := f.r.sectorOffset(x.LBA + within/payload)
+		if err != nil {
+			return n, &SectorReadError{LBA: x.LBA + within/payload, Offset: f.starts[i] + within - inner, Err: err}
+		}
+		start += int64(g.DataOffset)
 		if g.XA {
 			// A subheader that will not read says nothing about the payload.
 			var sub [subheaderSize]byte

@@ -27,6 +27,7 @@ func FuzzReader(f *testing.F) {
 	f.Add(make([]byte, 40960))
 	f.Add([]byte{})
 	f.Add(testiso.BuildXA())
+	f.Add(testiso.BuildSession(300))
 	f.Add(withoutHeaders(testiso.BuildXA()))
 	f.Add(flatten(buildPXTFISO(f)))
 	f.Add(flatten(buildRelocatedISO(f)))

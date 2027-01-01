@@ -48,10 +48,8 @@ func runRip(args []string) int {
 		fmt.Fprintf(os.Stderr, "  <device>  CD/DVD device (e.g. /dev/sr0, /dev/disk2)\n")
 		fmt.Fprintf(os.Stderr, "  <output>  output path (.iso) or stem for cuebin (.bin+.cue)\n\n")
 		fs.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nA session that does not begin at LBA 0 gives an ISO whose own\n"+
-			"offsets start at 0 while its internal directory records still hold\n"+
-			"absolute disc LBAs; the same limitation applies to a data track\n"+
-			"exported with \"cuetool export\".\n")
+		fmt.Fprintf(os.Stderr, "\nAn ISO of a later session keeps addresses that count from the start\n"+
+			"of the disc. fstool allows for that; other software may not.\n")
 	}
 	if code, ok := parseFlags(fs, args, 2); !ok {
 		return code

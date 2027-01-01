@@ -174,7 +174,7 @@ func (w *walker) walkDir(lba, size int64, path string, depth int) error {
 	// is zero (the PVD region was damaged), the constant cap is used instead.
 	// Clamping to zero (never negative) keeps a directory past the end of the
 	// volume from silently yielding nothing.
-	total := w.r.totalSectors
+	total := w.r.volumeEnd()
 	switch {
 	case total > 0 && dirSectors > total-lba:
 		room := total - lba
@@ -353,7 +353,7 @@ func (d *dirWalk) record(rec []byte) error {
 			e.Interleaved = true
 			d.issue("%s: recorded in interleaved mode, which is not supported, so it cannot be read", fullPath)
 		}
-		if total := w.r.totalSectors; ext.Size > 0 && total > 0 &&
+		if total := w.r.volumeEnd(); ext.Size > 0 && total > 0 &&
 			ext.LBA+ext.Sectors() > total {
 			d.issue("%s: %d bytes at sector %d run past the end of the %d-sector volume", fullPath, ext.Size, ext.LBA, total)
 		}

@@ -298,3 +298,19 @@ func putRecord(dst []byte, offset int, lba, size uint32, isDir bool, name []byte
 	copy(r[33:], name)
 	return offset + recLen
 }
+
+// BuildSession returns Build's image as the later session of a disc that begins
+// at sector start: the same sectors, with every address counted from the start
+// of the disc.
+func BuildSession(start uint32) []byte {
+	img := Build()
+	pvd := img[pvdLBA*SectorSize:]
+	putU32both(pvd[80:], start+Sectors)
+	putU32both(pvd[156+2:], start+rootLBA)
+	root := img[rootLBA*SectorSize:][:SectorSize]
+	for off := 0; root[off] != 0; off += int(root[off]) {
+		lba := root[off+2:]
+		putU32both(lba, start+binary.LittleEndian.Uint32(lba))
+	}
+	return img
+}

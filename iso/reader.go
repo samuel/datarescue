@@ -117,6 +117,11 @@ type VolumeInfo struct {
 type Reader struct {
 	ra   io.ReaderAt
 	geom Geometry
+	// start is the image sector the volume's session begins at.
+	start int64
+	// first is the disc address of the image's first sector, which is not 0 in
+	// an image made from a later session alone.
+	first int64
 
 	// PrimaryLost is set when the primary volume descriptor is lost and the
 	// Joliet or the enhanced one is used in its place.
@@ -209,7 +214,7 @@ var ErrPVDUnrecovered = errors.New("iso: the primary volume descriptor was never
 // When there is no primary volume descriptor at any sector size, the volume is
 // opened from its Joliet or enhanced descriptor. PrimaryLost reports that.
 func OpenReader(ra io.ReaderAt) (*Reader, error) {
-	return open(ra, geometries)
+	return open(ra, geometries, 0)
 }
 
 // OpenReaderWithSectorSize is OpenReader for an image whose sector size is
@@ -219,14 +224,25 @@ func OpenReaderWithSectorSize(ra io.ReaderAt, sectorSize int) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return open(ra, geoms)
+	return open(ra, geoms, 0)
 }
 
-func open(ra io.ReaderAt, geoms []Geometry) (*Reader, error) {
+// OpenSession opens the volume in a later session of a disc, which begins at
+// sector start of the image. Addresses on the volume count from the start of
+// the disc, and can lead to files in the sessions before it.
+func OpenSession(ra io.ReaderAt, sectorSize int, start int64) (*Reader, error) {
+	geoms, err := Geometries(sectorSize)
+	if err != nil {
+		return nil, err
+	}
+	return open(ra, geoms, start)
+}
+
+func open(ra io.ReaderAt, geoms []Geometry, start int64) (*Reader, error) {
 	var unrecovered error
 	for _, g := range geoms {
-		r := &Reader{ra: ra, geom: g}
-		pvd, err := r.ReadSector(16)
+		r := &Reader{ra: ra, geom: g, start: start}
+		pvd, err := r.ReadSector(start + 16)
 		if err != nil {
 			// A range the rescue never recovered means something different
 			// from a short image.
@@ -248,7 +264,7 @@ func open(ra io.ReaderAt, geoms []Geometry) (*Reader, error) {
 		result = fmt.Errorf("%w: %w", ErrPVDUnrecovered, unrecovered)
 	}
 	for _, g := range geoms {
-		r := &Reader{ra: ra, geom: g}
+		r := &Reader{ra: ra, geom: g, start: start}
 		vd, kind := r.findSupplementary()
 		if vd == nil {
 			continue
@@ -266,6 +282,7 @@ func open(ra io.ReaderAt, geoms []Geometry) (*Reader, error) {
 			r.volume.setIdentifiers(identifiers(vd, false))
 		}
 		r.setTree(kind, vd)
+		r.findFirst(vd)
 		r.detectRockRidge()
 		return r, nil
 	}
@@ -277,7 +294,7 @@ func open(ra io.ReaderAt, geoms []Geometry) (*Reader, error) {
 // stepped over, and the first sector that reads as something else ends the
 // search.
 func (r *Reader) findSupplementary() (found []byte, kind treeKind) {
-	for lba := int64(17); lba < 17+maxVolumeDescriptors; lba++ {
+	for lba := r.start + 17; lba < r.start+17+maxVolumeDescriptors; lba++ {
 		vd, err := r.ReadSector(lba)
 		if errors.Is(err, ddrescue.ErrNotRecovered) {
 			continue
@@ -428,7 +445,7 @@ func (r *Reader) init(pvd []byte) error {
 	// a missing terminator cannot run to the end of the image.
 	var lost []int64
 	var lostErr error
-	for lba := int64(17); lba < 17+maxVolumeDescriptors; lba++ {
+	for lba := r.start + 17; lba < r.start+17+maxVolumeDescriptors; lba++ {
 		vd, err := r.ReadSector(lba)
 		if err != nil {
 			if lostErr == nil {
@@ -468,8 +485,55 @@ func (r *Reader) init(pvd []byte) error {
 		r.issues = append(r.issues, fmt.Sprintf("%d volume descriptor sectors from LBA %d on are unreadable%s: %s",
 			len(lost), lost[0], effect, lostErr))
 	}
+	r.findFirst(pvd)
 	r.detectRockRidge()
 	return nil
+}
+
+// maxRootSearch bounds the search for the root directory, which writers put
+// close after the volume descriptors.
+const maxRootSearch = 4096
+
+// findFirst works out the disc address of the image's first sector. An image of
+// a later session starts at its own sector 0 while its addresses still count
+// from the start of the disc. The root directory and the path table both record
+// the root's address, so either one found at another sector gives the
+// difference.
+func (r *Reader) findFirst(vd []byte) {
+	root := extentLBA(vd[156:190])
+	tables := parsePathTableLocation(vd).little
+	table := tables[0]
+	isRoot := func(sec []byte) bool {
+		return len(sec) >= minRecord && sec[0] >= minRecord && sec[25]&flagDirectory != 0 &&
+			sec[32] == 1 && sec[33] == 0 && extentLBA(sec) == root
+	}
+	// A path table begins with the root: a one-byte name, its address, and
+	// itself as its parent.
+	isTable := func(sec []byte) bool {
+		return len(sec) >= 10 && sec[0] == 1 && binary.LittleEndian.Uint16(sec[6:]) == 1 && sec[8] == 0 &&
+			int64(binary.LittleEndian.Uint32(sec[2:]))+int64(sec[1]) == root
+	}
+	if sec, err := r.ReadSector(root); err == nil && isRoot(sec) {
+		return
+	}
+	if sec, err := r.ReadSector(table); err == nil && isTable(sec) {
+		return
+	}
+	from := r.start + 17
+	for s := from; s < min(from+maxRootSearch, max(root, table)); s++ {
+		sec, err := r.ReadSector(s)
+		switch {
+		case errors.Is(err, io.EOF):
+			return
+		case err != nil:
+		case s < root && isRoot(sec):
+			r.first = root - s
+			return
+		case s < table && s != tables[1] && isTable(sec):
+			r.first = table - s
+			return
+		}
+	}
 }
 
 // rootRecordTime decodes the recording date of the root directory record a
@@ -604,6 +668,40 @@ func (r *Reader) Volume() VolumeInfo {
 // TotalSectors returns the volume space size declared in the PVD.
 func (r *Reader) TotalSectors() int64 { return r.totalSectors }
 
+// FirstSector returns the disc address of the image's first sector. It is 0
+// unless the image was made from a later session alone.
+func (r *Reader) FirstSector() int64 { return r.first }
+
+// End returns the image sector the volume ends at. Some writers count the size
+// of a later session's volume from the start of the disc and others from the
+// start of the session.
+func (r *Reader) End() int64 {
+	if r.totalSectors > r.start+r.first {
+		return r.totalSectors - r.first
+	}
+	return r.start + r.totalSectors
+}
+
+// volumeEnd is an address no part of the volume can lie past, whichever way its
+// size is counted, or 0 when the size is not known.
+func (r *Reader) volumeEnd() int64 {
+	if r.totalSectors == 0 {
+		return 0
+	}
+	return r.start + r.first + r.totalSectors
+}
+
+// ErrEarlierSession reports data in a session before the one the image holds.
+var ErrEarlierSession = errors.New("iso: the sector is in an earlier session, which is not in the image")
+
+// sectorOffset returns where a sector begins in the image.
+func (r *Reader) sectorOffset(lba int64) (int64, error) {
+	if lba < r.first {
+		return 0, ErrEarlierSession
+	}
+	return (lba - r.first) * int64(r.geom.SectorSize), nil
+}
+
 // SectorSize returns the detected physical sector size.
 func (r *Reader) SectorSize() int { return r.geom.SectorSize }
 
@@ -735,7 +833,11 @@ func (r *Reader) ReadSector(lba int64) ([]byte, error) {
 func (r *Reader) readSectorInto(lba int64, buf []byte, form2 bool) (int, error) {
 	payload := int(Extent{Form2: form2}.SectorData())
 	off := r.geom.DataOffset
-	n, err := r.ra.ReadAt(buf, lba*int64(r.geom.SectorSize))
+	at, err := r.sectorOffset(lba)
+	if err != nil {
+		return 0, fmt.Errorf("iso: read sector %d: %w", lba, err)
+	}
+	n, err := r.ra.ReadAt(buf, at)
 	if r.geom.XA && n >= off {
 		if err := checkForm(buf[off-subheaderSize:off], form2); err != nil {
 			return 0, fmt.Errorf("iso: read sector %d: %w", lba, err)
@@ -749,10 +851,12 @@ func (r *Reader) readSectorInto(lba int64, buf []byte, form2 bool) (int, error) 
 
 // ExtentBytes returns the image byte range holding one extent. On a raw image
 // a sector takes up more bytes than it holds of the file, so a caller
-// cross-referencing a rescue map must use this rather than multiply by 2048. A multi-extent file needs one call per extent.
+// cross-referencing a rescue map must use this rather than multiply by 2048. A
+// multi-extent file needs one call per extent. The offset is negative for an
+// extent in a session before the one the image holds.
 func (r *Reader) ExtentBytes(x Extent) (off, length int64) {
 	ss := int64(r.geom.SectorSize)
-	return x.LBA * ss, max(x.Sectors(), 1) * ss
+	return (x.LBA - r.first) * ss, max(x.Sectors(), 1) * ss
 }
 
 // OpenFile returns a streaming reader over a file's extents, in order. An
@@ -854,7 +958,7 @@ func (fr *FileReader) Read(p []byte) (int, error) {
 			// Past the end of both the image and the volume there is no medium
 			// left to have lost anything: the recorded size is wrong, and
 			// filling to it could write gigabytes of zeros.
-			absurd := errors.Is(err, io.EOF) && fr.lba >= fr.r.totalSectors
+			absurd := errors.Is(err, io.EOF) && fr.lba >= fr.r.volumeEnd()
 			if absurd {
 				err = fmt.Errorf("the file runs past the end of the volume: %w", err)
 			}

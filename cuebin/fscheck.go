@@ -54,7 +54,8 @@ type FileEntry struct {
 	EndLBA     int64
 	Sectors    []SectorRange
 	BadSectors []int64
-	// MissingSectors counts the file's sectors past the end of the BIN.
+	// MissingSectors counts the file's sectors past the end of the BIN, or in a
+	// session before those it holds.
 	MissingSectors int64
 }
 
@@ -125,12 +126,12 @@ func (r *FSResult) checkEnd(end int64, vr *VerifyResult) {
 // mark records which of the file's sectors are bad.
 func (fe *FileEntry) mark(vr *VerifyResult) {
 	for _, r := range fe.Sectors {
-		for s := r.Start; s < min(r.End, vr.TotalSectors); s++ {
+		for s := max(r.Start, 0); s < min(r.End, vr.TotalSectors); s++ {
 			if vr.Sectors[s].MapBad || vr.Sectors[s].BadEDC || vr.Sectors[s].Unreadable {
 				fe.BadSectors = append(fe.BadSectors, s)
 			}
 		}
-		fe.MissingSectors += max(r.End-max(r.Start, vr.TotalSectors), 0)
+		fe.MissingSectors += max(r.End-max(r.Start, vr.TotalSectors), 0) + max(min(r.End, 0)-r.Start, 0)
 	}
 }
 
@@ -150,6 +151,9 @@ func (r *FSResult) addIssue(format string, args ...any) {
 // failure here should cost the operator the rest of the report. There is always
 // a result: a disc on which nothing can be reached yields an FSUnknown one that
 // says why.
+//
+// A filesystem can begin at any data track, as the one in the second session of
+// an enhanced music CD does. UDF is looked for only at the start of the BIN.
 func CheckFilesystems(src *Source, tracks []CueTrack, vr *VerifyResult) []*FSResult {
 	// What goes wrong before a filesystem is found is reported with the first.
 	var pending FSResult
@@ -168,46 +172,74 @@ func CheckFilesystems(src *Source, tracks []CueTrack, vr *VerifyResult) []*FSRes
 		pending.addIssue("%s", err)
 	}
 
-	switch r, err := iso.OpenReaderWithSectorSize(ra, sectorSize); {
-	case err == nil:
-		found = append(found, buildISOFSResult(r, vr))
-	case errors.Is(err, iso.ErrPVDUnrecovered):
-		// "The volume descriptor was never recovered" and "this disc carries no
-		// ISO 9660" are different answers, and only the map tells them apart.
-		pending.addIssue("%s", err)
-	}
+	var sectorErrs []string
+	for _, start := range dataStarts(tracks) {
+		if total := src.Size / int64(sectorSize); start > 0 && start >= total {
+			pending.addIssue("the data track at sector %d is past the end of the BIN, which holds %d", start, total)
+			continue
+		}
+		switch r, err := iso.OpenSession(ra, sectorSize, start); {
+		case err == nil:
+			found = append(found, buildISOFSResult(r, vr))
+		case errors.Is(err, iso.ErrPVDUnrecovered):
+			// "The volume descriptor was never recovered" and "this disc carries no
+			// ISO 9660" are different answers, and only the map tells them apart.
+			pending.addIssue("%s", err)
+		}
 
-	apple, err := appleVolumes(ra, src.Size, sectorSize, vr)
-	for _, res := range apple {
-		// A map with no volume that opened matters only for what is wrong with
-		// it, unless it is all there is.
-		if len(found) == 0 || res.Type != FSApplePartitionMap || len(res.Issues) > 0 {
-			found = append(found, res)
+		apple, err := appleVolumes(ra, src.Size, sectorSize, start, vr)
+		for _, res := range apple {
+			// A map with no volume that opened matters only for what is wrong with
+			// it, unless it is all there is.
+			if len(found) == 0 || res.Type != FSApplePartitionMap || len(res.Issues) > 0 {
+				found = append(found, res)
+			}
+		}
+		if err != nil {
+			sectorErrs = append(sectorErrs, fmt.Sprintf("sector %d would not read, and no partition map was found: %s", start, err))
 		}
 	}
 	if len(found) == 0 {
-		if err != nil {
-			// Returning FSUnknown silently would claim the disc has no filesystem.
-			pending.addIssue("sector 0 would not read, and no partition map was found: %s", err)
-		}
+		// Returning FSUnknown silently would claim the disc has no filesystem.
+		pending.Issues = append(pending.Issues, sectorErrs...)
 		return []*FSResult{&pending}
 	}
 	found[0].Issues = append(pending.Issues, found[0].Issues...)
 	return found
 }
 
+// dataStarts returns the sectors a filesystem can begin at: the start of each
+// data track.
+func dataStarts(tracks []CueTrack) []int64 {
+	var out []int64
+	for i := range tracks {
+		if tracks[i].Mode == "AUDIO" {
+			continue
+		}
+		var start int64 // the first track's filesystem begins with the file
+		if i > 0 {
+			var err error
+			if start, err = tracks[i].StartLBA(); err != nil {
+				continue // reported when the track's bounds are worked out
+			}
+		}
+		out = append(out, start)
+	}
+	return out
+}
+
 // appleVolumes looks for an Apple partition map and for an HFS volume with no
-// map, which starts where the disc does. The error is why sector 0 did not read
-// when neither was found.
+// map, at the data track beginning at sector start. The error is why the track's
+// first sector did not read when neither was found.
 //
 // The map is parsed structurally: one disc in this archive carries the string
 // "Apple_HFS" six times, only one of which is an entry.
-func appleVolumes(ra io.ReaderAt, size int64, sectorSize int, vr *VerifyResult) ([]*FSResult, error) {
+func appleVolumes(ra io.ReaderAt, size int64, sectorSize int, start int64, vr *VerifyResult) ([]*FSResult, error) {
 	// BinSectorSize has already accepted the sector size.
 	geoms, _ := iso.Geometries(sectorSize)
 	var sec0Err error
 	for _, g := range geoms {
-		sr := &sectorReader{ra: ra, geom: g}
+		sr := &sectorReader{ra: ra, geom: g, start: start}
 		var sig [2]byte
 		_, err := sr.ReadAt(sig[:], 0)
 		if err != nil || sig == apm.DriverSignature {
@@ -218,10 +250,10 @@ func appleVolumes(ra io.ReaderAt, size int64, sectorSize int, vr *VerifyResult) 
 			}
 			sec0Err = err
 		}
-		cooked := size / int64(sectorSize) * iso.UserDataSize
+		cooked := (size/int64(sectorSize) - start) * iso.UserDataSize
 		if vol, err := hfs.Open(sr, 0, cooked); err == nil {
 			res := &FSResult{}
-			fillHFS(res, vol, vr)
+			fillHFS(res, vol, start, vr)
 			return []*FSResult{res}, nil
 		}
 	}
@@ -281,7 +313,7 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 		entry := FileEntry{Path: e.Path}
 		ranges := make([]SectorRange, 0, len(e.Extents))
 		for _, x := range e.Extents {
-			ranges = append(ranges, SectorRange{x.LBA, x.LBA + x.Sectors()})
+			ranges = append(ranges, SectorRange{x.LBA - r.FirstSector(), x.LBA - r.FirstSector() + x.Sectors()})
 		}
 		entry.setSectors(ranges)
 		if vr != nil {
@@ -294,7 +326,7 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 	// collected after it rather than at open time. Walk fails only when the
 	// callback asks it to stop, and this one never does.
 	res.Issues = append(res.Issues, r.Issues()...)
-	res.checkEnd(r.TotalSectors(), vr)
+	res.checkEnd(r.End(), vr)
 	for i := range res.Files {
 		if res.Files[i].Affected() {
 			res.AffectedFiles++
@@ -307,18 +339,19 @@ func buildISOFSResult(r *iso.Reader, vr *VerifyResult) *FSResult {
 // byte stream, so a parser that reads by byte offset can read a filesystem
 // inside a BIN.
 //
-// It carries no base offset: apm.ReadMap and hfs.Open both take one, so they
-// handle a partition that begins part way into a 2048-byte sector.
+// It begins at a track, and a partition's offset within that is left to
+// apm.ReadMap and hfs.Open, since it can be part way into a 2048-byte sector.
 type sectorReader struct {
-	ra   io.ReaderAt
-	geom iso.Geometry
+	ra    io.ReaderAt
+	geom  iso.Geometry
+	start int64 // the sector the stream begins at
 }
 
 func (sr *sectorReader) ReadAt(p []byte, off int64) (int, error) {
 	var totalRead int
 	for totalRead < len(p) {
 		currentOff := off + int64(totalRead)
-		sector := currentOff / iso.UserDataSize
+		sector := sr.start + currentOff/iso.UserDataSize
 		inSector := currentOff % iso.UserDataSize
 		binOffset := sector*int64(sr.geom.SectorSize) + int64(sr.geom.DataOffset) + inSector
 
@@ -381,20 +414,20 @@ func parseAPM(sr *sectorReader, vr *VerifyResult) []*FSResult {
 			volume = &FSResult{}
 			out = append(out, volume)
 		}
-		fillHFS(volume, vol, vr)
+		fillHFS(volume, vol, sr.start, vr)
 	}
 	return out
 }
 
 // fillHFS describes an open HFS volume and maps each file's forks to the disc
-// sectors holding them.
-func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
+// sectors holding them. start is the sector the volume's offsets count from.
+func fillHFS(res *FSResult, vol *hfs.Volume, start int64, vr *VerifyResult) {
 	res.Type = FSHFS
 	if vol.Header != nil {
 		res.Type = FSHFSPlus
 	}
 	end := vol.AllocBlockOffset(vol.Blocks())
-	res.checkEnd((end+iso.UserDataSize-1)/iso.UserDataSize, vr)
+	res.checkEnd(start+(end+iso.UserDataSize-1)/iso.UserDataSize, vr)
 	res.VolumeLabel = vol.Label()
 	res.DeclaredSectors = vol.Bytes() / iso.UserDataSize
 
@@ -443,8 +476,8 @@ func fillHFS(res *FSResult, vol *hfs.Volume, vr *VerifyResult) {
 				// inside a partition that does not begin on a sector boundary
 				// lands in the sector that really holds it.
 				sectors = append(sectors, SectorRange{
-					Start: rg.ImageOffset / iso.UserDataSize,
-					End:   (rg.ImageOffset + rg.Length + iso.UserDataSize - 1) / iso.UserDataSize,
+					Start: start + rg.ImageOffset/iso.UserDataSize,
+					End:   start + (rg.ImageOffset+rg.Length+iso.UserDataSize-1)/iso.UserDataSize,
 				})
 			}
 		}
@@ -491,7 +524,7 @@ func DeepVerifyFiles(src *Source, tracks []CueTrack, fsr *FSResult) {
 		fe.BadSectors = fe.BadSectors[:0]
 		// What lies past the end of the BIN is in MissingSectors already.
 		for _, r := range fe.Sectors {
-			for lba := r.Start; lba < min(r.End, src.Size/int64(sectorSize)); lba++ {
+			for lba := max(r.Start, 0); lba < min(r.End, src.Size/int64(sectorSize)); lba++ {
 				if _, err := ra.ReadAt(buf, lba*int64(sectorSize)); err != nil {
 					fe.BadSectors = append(fe.BadSectors, lba)
 					if !errors.Is(err, ddrescue.ErrNotRecovered) {
