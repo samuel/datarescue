@@ -69,7 +69,8 @@ How well each format has been exercised differs:
   `DATARESCUE_QIC_DIR` point the tests at real ones.
 - **Optical drives** are tested in a virtual machine with an emulated drive and
   against a fake device for what the emulator cannot produce (see
-  [Testing](#testing)).
+  [Testing](#testing)). On macOS, music CDs with a Mode 1 or a Mode 2 data
+  session have also been read in a real drive.
 
 What is not supported:
 

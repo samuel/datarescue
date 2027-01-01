@@ -114,7 +114,8 @@ func checkArchive(t *testing.T, path string) int {
 	}
 
 	// Every file's position, and every file's bytes.
-	var read, damaged, magicOK, magicBad int
+	var read, magicOK, magicBad int
+	damaged := map[string]bool{}
 	for i := range a.Files() {
 		f := &a.Files()[i]
 		if f.Dir {
@@ -123,7 +124,7 @@ func checkArchive(t *testing.T, path string) int {
 		data, err := io.ReadAll(a.OpenFile(f))
 		switch {
 		case err != nil:
-			damaged++
+			damaged[f.Path] = true
 			t.Logf("  %s stopped after %d of %d bytes: %v", f.Path, len(data), f.Size, err)
 			continue
 		case int64(len(data)) != f.Size:
@@ -145,7 +146,7 @@ func checkArchive(t *testing.T, path string) int {
 			}
 		}
 	}
-	t.Logf("  %d files read whole, %d stopped on damage, %d signatures matched", read, damaged, magicOK)
+	t.Logf("  %d files read whole, %d stopped on damage, %d signatures matched", read, len(damaged), magicOK)
 	if magicBad > 0 {
 		t.Errorf("%d files do not begin with the signature their name implies", magicBad)
 	}
@@ -153,7 +154,7 @@ func checkArchive(t *testing.T, path string) int {
 	for _, d := range a.Diagnostics() {
 		t.Logf("  %s: %s", d.Kind, d.Message)
 	}
-	checkScanAgrees(t, path, a)
+	checkScanAgrees(t, path, a, damaged)
 	return read
 }
 
@@ -162,9 +163,11 @@ func checkArchive(t *testing.T, path string) int {
 // offsets are a running total over every record; the data region holds no size
 // but repeats each record inline with its path, so its offsets are read
 // directly and its sizes are the distance to the next record less the trailer
-// bytes. Nothing is shared between the two, so each checks the other: on both
-// real archives they agree on every file, its size and its position.
-func checkScanAgrees(t *testing.T, path string, fromCatalog *qic.Archive) {
+// bytes. Nothing is shared between the two, so each checks the other.
+//
+// A file in damaged can come out shorter from the scan, which does not know where
+// it ends.
+func checkScanAgrees(t *testing.T, path string, fromCatalog *qic.Archive, damaged map[string]bool) {
 	if fromCatalog.FromScan() {
 		return // the catalog was unreadable, so there is nothing to compare
 	}
@@ -183,7 +186,7 @@ func checkScanAgrees(t *testing.T, path string, fromCatalog *qic.Archive) {
 			missing++
 			continue
 		}
-		if got.Size != want.Size {
+		if got.Size > want.Size || got.Size < want.Size && !damaged[want.Path] {
 			wrongSize++
 		}
 		if got.DataOffset() != want.DataOffset() {
@@ -193,6 +196,7 @@ func checkScanAgrees(t *testing.T, path string, fromCatalog *qic.Archive) {
 	if missing+wrongSize+wrongOffset > 0 {
 		t.Errorf("the data region and the catalog disagree: %d files missing from the scan, %d sizes and %d positions differ",
 			missing, wrongSize, wrongOffset)
+		return
 	}
 	t.Logf("  the data region's own records agree with the catalog on all %d entries", len(fromCatalog.Files()))
 	_ = scan.Diagnostics()
