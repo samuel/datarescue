@@ -203,9 +203,8 @@ type Device interface {
 // gets the data but loses the raw sector's EDC, and a caller should ask before
 // making that trade.
 //
-// The medium's block size need not be 2048: the read is a byte range, and
-// every block size an optical or block device reports divides or is divided by
-// a 2048-byte sector.
+// The medium's block size need not be 2048. On macOS a CD with an audio track
+// has blocks of 2352 bytes.
 type CookedFallbackReader interface {
 	ReadSectorCooked(lba int64) ([]byte, error)
 }

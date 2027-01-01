@@ -725,9 +725,9 @@ they stay distinguishable from low-level-verified ones after the fact. That
 sidecar is written only for CD media — on a DVD there is no low-level path to
 contrast with, so it would duplicate the main `.map` byte for byte.
 
-On macOS the block path appears to go through the same driver command as the
-low-level read, so `-cooked-fallback` may recover nothing extra there. That is
-from reading the interface and has not been checked on a drive.
+On macOS a CD with an audio track is read in blocks of 2352 bytes, whole raw
+sectors, and the data is taken out of them. Whether the block path recovers a
+damaged sector there that the low-level read could not has not been tried.
 
 `-format cuebin` needs raw 2352-byte sectors, which have no plain-block
 equivalent, so it refuses a DVD outright.

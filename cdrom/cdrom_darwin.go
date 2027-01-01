@@ -111,6 +111,9 @@ type darwinDevice struct {
 	// lastType is the sector type the last data sector was read as, which the
 	// next one is most likely to have too.
 	lastType uint8
+	// rawBlocks is set when the device's blocks are whole 2352-byte sectors, as
+	// they are on a CD with an audio track.
+	rawBlocks bool
 }
 
 func Open(path string) (Device, error) {
@@ -118,7 +121,21 @@ func Open(path string) (Device, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cdrom: open %s: %w", path, err)
 	}
-	return &darwinDevice{f: f, retries: 3}, nil
+	d := &darwinDevice{f: f, retries: 3}
+	// A failure leaves the size every other medium has, and TOC reports a
+	// device that answers nothing.
+	if size, err := d.blockSize(); err == nil {
+		d.rawBlocks = size == RawSectorSize
+	}
+	return d, nil
+}
+
+func (d *darwinDevice) blockSize() (uint32, error) {
+	var size uint32
+	if err := ioctl(d.f.Fd(), ioctlGetBlockSize, uintptr(unsafe.Pointer(&size))); err != nil { //nolint:gosec // audited: the ioctl writes one uint32 through the address, and the variable outlives the call
+		return 0, fmt.Errorf("cdrom: DKIOCGETBLOCKSIZE: %w", err)
+	}
+	return size, nil
 }
 
 func (d *darwinDevice) Close() error { return d.f.Close() }
@@ -160,9 +177,9 @@ func (d *darwinDevice) TOC() (TOC, error) {
 // because a DVD has neither; the rip loop only needs to know where the data
 // starts and ends.
 func (d *darwinDevice) blockDeviceTOC() (TOC, error) {
-	var blockSize uint32
-	if err := ioctl(d.f.Fd(), ioctlGetBlockSize, uintptr(unsafe.Pointer(&blockSize))); err != nil { //nolint:gosec // audited: the ioctl writes one uint32 through the address, and the variable outlives the call
-		return TOC{}, fmt.Errorf("cdrom: DKIOCGETBLOCKSIZE: %w", err)
+	blockSize, err := d.blockSize()
+	if err != nil {
+		return TOC{}, err
 	}
 	var blockCount uint64
 	if err := ioctl(d.f.Fd(), ioctlGetBlockCount, uintptr(unsafe.Pointer(&blockCount))); err != nil { //nolint:gosec // audited: the ioctl writes one uint64 through the address, and the variable outlives the call
@@ -278,7 +295,8 @@ func (d *darwinDevice) readShape(lba int64, sh readShape, attempts int) ([]byte,
 // same one mount and dd use) instead of the DKIOCCDREAD ioctl ReadSector
 // issues. It is used for media ReadSector cannot address at all (a DVD, whose
 // device node rejects every CD ioctl) and for a sector where the low-level
-// path failed and the operator has allowed this fallback. Unlike ReadSector
+// path failed and the operator has allowed this fallback. Where the blocks are
+// raw sectors, the data is taken out of one. Unlike ReadSector
 // there is no upper bound on lba: a DVD's LBAs routinely exceed MaxLBA, which
 // is a limit of MSF addressing and not of the medium, and an offset past the
 // end fails naturally through ReadAt.
@@ -286,16 +304,27 @@ func (d *darwinDevice) ReadSectorCooked(lba int64) ([]byte, error) {
 	if lba < 0 {
 		return nil, fmt.Errorf("cdrom: negative LBA %d", lba)
 	}
-	buf := make([]byte, DataSectorSize)
+	size := int64(DataSectorSize)
+	if d.rawBlocks {
+		size = RawSectorSize
+	}
+	buf := make([]byte, size)
 	var lastErr error
 	for attempt := range d.retries {
 		retryWait(attempt)
-		if _, err := d.f.ReadAt(buf, lba*DataSectorSize); err != nil {
+		if _, err := d.f.ReadAt(buf, lba*size); err != nil {
 			lastErr = fmt.Errorf("cdrom: block read lba %d: %w", lba, err)
 			if !retryable(err) {
 				break
 			}
 			continue
+		}
+		if d.rawBlocks {
+			data, err := userData(buf)
+			if err != nil {
+				return nil, fmt.Errorf("cdrom: block read lba %d: %w", lba, err)
+			}
+			return data, nil
 		}
 		return buf, nil
 	}

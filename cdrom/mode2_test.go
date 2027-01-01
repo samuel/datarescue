@@ -21,6 +21,14 @@ func TestForm1Data(t *testing.T) {
 	if _, err := form1Data(testcd.MODE1(want, 0)); !errors.Is(err, errNotMode2) {
 		t.Errorf("Mode 1: %v; want errNotMode2", err)
 	}
+	for name, raw := range map[string][]byte{"Mode 1": testcd.MODE1(want, 0), "Mode 2 Form 1": raw} {
+		if got, err := userData(raw); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("userData of %s: %d bytes, %v; want its data", name, len(got), err)
+		}
+	}
+	if _, err := userData(make([]byte, RawSectorSize)); !errors.Is(err, errNotData) {
+		t.Errorf("userData of audio: %v; want errNotData", err)
+	}
 	if got := SectorMode(raw); got != Mode2 {
 		t.Errorf("SectorMode = %d; want 2", got)
 	}

@@ -4,10 +4,14 @@ package cdrom
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+
+	"samuelks.com/datarescue/internal/testcd"
 )
 
 // TestReadSectorCookedReadsThePlainBlockPath needs no drive: ReadSectorCooked
@@ -50,6 +54,32 @@ func TestReadSectorCookedReadsThePlainBlockPath(t *testing.T) {
 	}
 	if _, err := dev.ReadSectorCooked(-1); err == nil {
 		t.Error("ReadSectorCooked(-1) succeeded; want an error")
+	}
+}
+
+// A CD with an audio track has 2352-byte blocks, whole raw sectors, so its
+// sectors are not at multiples of 2048.
+func TestReadSectorCookedOnRawBlocks(t *testing.T) {
+	t.Parallel()
+	data := func(lba int64) []byte { return bytes.Repeat([]byte{byte(lba + 1)}, DataSectorSize) }
+	image := slices.Concat(make([]byte, RawSectorSize), testcd.MODE1(data(1), 1), testcd.Mode2Form1(data(2), 2))
+	path := filepath.Join(t.TempDir(), "raw.img")
+	if err := os.WriteFile(path, image, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck // read-only test file
+	dev := &darwinDevice{f: f, retries: 1, rawBlocks: true}
+	for _, lba := range []int64{1, 2} {
+		if got, err := dev.ReadSectorCooked(lba); err != nil || !bytes.Equal(got, data(lba)) {
+			t.Errorf("sector %d: %d bytes, %v; want its data", lba, len(got), err)
+		}
+	}
+	if _, err := dev.ReadSectorCooked(0); !errors.Is(err, errNotData) {
+		t.Errorf("an audio sector: %v; want errNotData", err)
 	}
 }
 

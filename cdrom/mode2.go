@@ -25,7 +25,20 @@ func SectorMode(raw []byte) byte {
 var (
 	errNotForm1 = errors.New("the sector is Mode 2 but not Form 1, so it does not hold 2048 bytes")
 	errNotMode2 = errors.New("the sector is not Mode 2")
+	errNotData  = errors.New("the sector has no data header")
 )
+
+// userData returns the 2048 bytes of data a raw sector holds.
+func userData(raw []byte) ([]byte, error) {
+	const mode1Data = 16
+	switch SectorMode(raw) {
+	case Mode1:
+		return raw[mode1Data : mode1Data+DataSectorSize], nil
+	case Mode2:
+		return form1Data(raw)
+	}
+	return nil, errNotData
+}
 
 // form1Data returns the 2048 bytes a raw Mode 2 Form 1 sector holds. They
 // follow the header and the two copies of the 4-byte subheader.

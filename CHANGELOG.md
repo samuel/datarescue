@@ -97,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `disctool rip -cooked-fallback` on macOS failed for every sector of a CD with an
+  audio track, or could read from the wrong place on the disc.
 - 86F: a sector with a CRC error could be returned as good data.
 - `fstool info` read a FAT32 volume's label, serial number and system ID from the
   wrong place.
