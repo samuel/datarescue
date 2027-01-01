@@ -141,6 +141,14 @@ func TestTOCFromBlockGeometry(t *testing.T) {
 	}
 }
 
+// Naming a type the sector is not of can hang the drive.
+func TestRawShapeNamesNoType(t *testing.T) {
+	t.Parallel()
+	if want := (readShape{area: 0xF8, sectorType: 0, size: RawSectorSize}); rawShape != want {
+		t.Errorf("rawShape = %+v; want %+v", rawShape, want)
+	}
+}
+
 func TestOrderShapes(t *testing.T) {
 	t.Parallel()
 	types := func(shapes []readShape) []uint8 {
@@ -150,10 +158,10 @@ func TestOrderShapes(t *testing.T) {
 		}
 		return out
 	}
-	if got, want := types(orderShapes(rawShapes, sectorTypeMode2Form1)), []uint8{sectorTypeMode2Form1, sectorTypeMode1, sectorTypeMode2Form2}; !slices.Equal(got, want) {
+	if got, want := types(orderShapes(userShapes, sectorTypeMode2Form1)), []uint8{sectorTypeMode2Form1, sectorTypeMode1}; !slices.Equal(got, want) {
 		t.Errorf("order = %v; want %v", got, want)
 	}
-	if got, want := types(orderShapes(rawShapes, 0)), []uint8{sectorTypeMode1, sectorTypeMode2Form1, sectorTypeMode2Form2}; !slices.Equal(got, want) {
+	if got, want := types(orderShapes(userShapes, 0)), []uint8{sectorTypeMode1, sectorTypeMode2Form1}; !slices.Equal(got, want) {
 		t.Errorf("order = %v; want %v", got, want)
 	}
 }

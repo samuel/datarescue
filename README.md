@@ -690,8 +690,7 @@ data track and ends at the audio track after it, or at the session's lead-out.
 
 A disc recorded in Mode 2 (CD-ROM XA, Video CD) is ripped to BIN/CUE unless
 `-format iso` is given, since it may hold Form 2 sectors, whose 2324 bytes do not
-fit an ISO image. Reading Mode 2 discs on macOS has not been tried on a real
-drive.
+fit an ISO image.
 
 The sectors between two sessions hold nothing a drive can return. They are not
 read; a BIN has zeros there, so that everything after them keeps its position,

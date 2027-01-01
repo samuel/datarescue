@@ -97,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `disctool rip` on macOS hung at the data track of a Mode 2 disc when ripping to
+  BIN/CUE.
 - `cuetool verify` did not look for a filesystem in a later session, so an enhanced
   music CD was reported as having none. `fstool` could not list the ISO 9660 files
   of an ISO made from such a session.

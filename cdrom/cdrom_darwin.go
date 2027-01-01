@@ -42,37 +42,35 @@ const (
 	sectorAreaHeader    = 0x20
 	sectorAreaUser      = 0x10
 	sectorAreaAuxiliary = 0x08
-	sectorAreaRawData   = sectorAreaSync | sectorAreaHeader | sectorAreaUser | sectorAreaAuxiliary
-	// A Mode 2 sector also has a subheader, which has to be asked for.
-	sectorAreaRawMode2 = sectorAreaRawData | sectorAreaSubHeader
+	// The subheader is only in a Mode 2 sector, and asking for it does no harm in
+	// the others.
+	sectorAreaWhole = sectorAreaSync | sectorAreaHeader | sectorAreaSubHeader | sectorAreaUser | sectorAreaAuxiliary
 )
 
 // Sector type constants from IOCDTypes.h.
 const (
+	sectorTypeUnknown    = 0x00 // any type
 	sectorTypeCDDA       = 0x01
 	sectorTypeMode1      = 0x02
 	sectorTypeMode2Form1 = 0x04
-	sectorTypeMode2Form2 = 0x05
+	sectorTypeMode2Form2 = 0x05 //nolint:unused // part of the set
 )
 
-// readShape is one way to ask for a sector. A drive returns a sector only when
-// it is of the type the request names.
+// readShape is one way to ask for a sector.
 type readShape struct {
 	area, sectorType uint8
 	size             int
 }
 
 var (
-	audioShape = readShape{sectorAreaRawData, sectorTypeCDDA, RawSectorSize}
-	// The types a data sector can have, for a 2048-byte read and a raw one.
+	audioShape = readShape{sectorAreaWhole &^ sectorAreaSubHeader, sectorTypeCDDA, RawSectorSize}
+	// rawShape names no type. Asked for a whole Mode 1 sector where there is a
+	// Mode 2 one, a drive can hang for minutes instead of failing.
+	rawShape = readShape{sectorAreaWhole, sectorTypeUnknown, RawSectorSize}
+	// The types a sector holding 2048 bytes of data can have.
 	userShapes = []readShape{
 		{sectorAreaUser, sectorTypeMode1, DataSectorSize},
 		{sectorAreaUser, sectorTypeMode2Form1, DataSectorSize},
-	}
-	rawShapes = []readShape{
-		{sectorAreaRawData, sectorTypeMode1, RawSectorSize},
-		{sectorAreaRawMode2, sectorTypeMode2Form1, RawSectorSize},
-		{sectorAreaRawMode2, sectorTypeMode2Form2, RawSectorSize},
 	}
 )
 
@@ -335,5 +333,9 @@ func (d *darwinDevice) ReadRawSector(lba int64, trackType TrackType) ([]byte, er
 	if trackType == TrackTypeAudio {
 		return d.readShape(lba, audioShape, d.retries)
 	}
-	return d.readData(lba, rawShapes)
+	buf, err := d.readShape(lba, rawShape, d.retries)
+	if err == nil && SectorMode(buf) == 0 {
+		return nil, fmt.Errorf("cdrom: read lba %d: %w", lba, errNotData)
+	}
+	return buf, err
 }
