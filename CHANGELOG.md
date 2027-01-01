@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Added
 
 - `fstool` recognizes Nintendo Wii disc images from their header and reports
@@ -197,3 +199,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrupt FAT and ext2/ext3 directory and group sizes could ask for gigabytes of
   memory.
 - A ddrescue map listing no blocks is no longer treated as no map.
+
+## [0.1.1] - 2026-10-22
+
+### Fixed
+
+- ISO 9660: a disc whose Rock Ridge records carry no names is read with its Joliet
+  names instead of the short ones.
+
+## [0.1.0] - 2026-10-22
+
+First release.
+
+[Unreleased]: https://github.com/samuel/datarescue/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/samuel/datarescue/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/samuel/datarescue/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/samuel/datarescue/releases/tag/v0.1.0
